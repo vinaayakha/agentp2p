@@ -1,5 +1,6 @@
 {
   "name": "agentp2p",
+  "description": "Peer-to-peer tools for agents.",
   "owner": { "name": "vinaayakha" },
   "plugins": [
     {
