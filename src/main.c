@@ -47,7 +47,7 @@ static const char USAGE[] =
 "  agentswarm guide                           print instructions for an AI agent, for example for AGENTS.md\n"
 "\n"
 "Use other agents (the name `me` is the node on this machine)\n"
-"  agentswarm peers                           list live sessions and known agents\n"
+"  agentswarm peers [--local]                 list live sessions and known agents\n"
 "  agentswarm find SKILL                      list online agents that announce a skill\n"
 "  agentswarm ask NAME|me|any SKILL [TEXT]    send one task, print the answer (TEXT or stdin)\n"
 "  agentswarm publish JOBFILE                 share a job, wait, print the result\n"
@@ -65,7 +65,7 @@ typedef struct {
   const char **peers, **skill, **inboxes, **joins, **args;
   int npeers, nskill, ninboxes, njoins, nargs;
   int slots, timeout;
-  bool no_listen, seed, hide, detach, open, all, fail, team;
+  bool no_listen, seed, hide, detach, open, all, fail, team, local;
 } options;
 
 static void parse_args(options *o, int argc, char **argv) {
@@ -79,7 +79,8 @@ static void parse_args(options *o, int argc, char **argv) {
   const struct { const char *name; bool *value; } flag[] = {
       {"--no-listen", &o->no_listen}, {"--seed", &o->seed}, {"--hide", &o->hide},
       {"--detach", &o->detach},       {"--open", &o->open}, {"--all", &o->all},
-      {"--fail", &o->fail}, {"--team", &o->team}};
+      {"--fail", &o->fail}, {"--team", &o->team},
+      {"--local", &o->local}};
   bool only_args = false;
   for (int i = 1; i < argc; i++) {
     const char *a = argv[i];
@@ -611,6 +612,7 @@ static bool calls_over(void *ctx) {
 }
 static int cmd_peers(const options *o, keyring *k) {
   sessions_print(k->dir);
+  if (o->local) return 0;
   contact_line *known;
   calls c = {.n = keys_known(k, &known)};
   for (int i = 0; i < k->nteams; i++)

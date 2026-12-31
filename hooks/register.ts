@@ -21,11 +21,12 @@ let child: Awaited<ReturnType<EngineInterface['process']['open']>>['token'] | un
 const waiting = new Set<string>() // tasks in this conversation without a reply
 const helpers = new Map<string, string>() // subagent id -> task id
 
-const program = ($: EngineInterface) => `${$.plugin.root}/scripts/agentswarm`
+// With `sh`: an upload of the plugin can lose the executable flag of the script.
+const program = ($: EngineInterface) => ['sh', `${$.plugin.root}/scripts/agentswarm`]
 
 async function run($: EngineInterface, args: string[], stdin = '', seconds = 60): Promise<Run> {
   try {
-    const r = await $.process.run([program($), ...args], { stdin, timeoutMs: seconds * 1000 })
+    const r = await $.process.run([...program($), ...args], { stdin, timeoutMs: seconds * 1000 })
     const err = r.stderr.split('\n').filter(l => !l.startsWith('[agentswarm]')).join('\n')
     return { isOk: r.exitCode === 0, out: r.stdout.trimEnd(), err: err.replace(/^agentswarm: /, '').trim() }
   } catch (e) {
@@ -92,7 +93,7 @@ async function connect($: EngineInterface, cwd: string) {
   me ||= `${(folder || 'session').slice(0, 24)}-${suffix}` // the same name after a restart of the child
   const isOpen = (await $.store.get('network')) === true
   const opened = await $.process.open({
-    argv: [program($), 'session', me, '--about', cwd, '--listen', isOpen ? '*:7400' : '127.0.0.1:0'],
+    argv: [...program($), 'session', me, '--about', cwd, '--listen', isOpen ? '*:7400' : '127.0.0.1:0'],
   })
   child = opened.token
   let rest = ''
@@ -302,13 +303,23 @@ export const register: Register = on => {
     const { to, text, minutes } = e as unknown as { to: string; text: string; minutes?: number }
     if (/^session_\w+$/.test(to)) return askCloud($, to, text)
     if (to === me) return { deny: 'This is your own session. Use "anyone" or a different name.' }
+    // The folder name alone is sufficient when only one session has it.
+    let session = to === 'anyone' ? ANYONE : to
+    if (session !== ANYONE && !to.includes('/')) {
+      const live = (await run($, ['peers', '--local'])).out.split('\n').map(l => l.split('\t')[1] ?? '').filter(n => n && n !== me)
+      const same = live.filter(n => n.replace(/-[0-9a-f]{4}$/, '') === to)
+      if (!live.includes(to) && same.length > 1) return { deny: `More than one session has this name. Use one of: ${same.join(', ')}` }
+      if (!live.includes(to) && same.length === 1) session = same[0]!
+    }
     const seconds = Math.min(Math.max(Math.round((minutes ?? 9) * 60), 10), 540)
-    const [agent, session] = to.includes('/') ? to.split('/', 2) as [string, string] : ['me', to === 'anyone' ? ANYONE : to]
+    let agent = 'me'
+    if (to.includes('/')) [agent = '', session = ''] = to.split('/', 2)
     const ask = (a: string, s: string) => run($, ['ask', a, s, '--name', me, '--timeout', String(seconds)], text, seconds + 20)
     let r = await ask(agent, session)
     // Not a session of the user: then it is the name of a teammate.
     if (!r.isOk && agent === 'me' && session !== ANYONE && r.err.includes('does not have the skill')) r = await ask(to, ANYONE)
     if (r.isOk) return { result: `Answer from ${to}:\n${r.out}` }
+    if (r.err.startsWith('unknown agent')) return { deny: `No live agent has the name "${to}". Use the peers tool to see the names.` }
     return { deny: r.err.includes('exit status 1') ? `${to} refused the task or stopped.` : r.err || 'No answer.' }
   })
 
