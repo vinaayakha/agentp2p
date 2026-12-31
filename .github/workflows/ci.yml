@@ -37,7 +37,7 @@ jobs:
         env:
           TEST_LOG: test-data
       - name: the plugin builds and starts
-        run: ./bin/agentswarm --help
+        run: ./scripts/agentswarm --help
       - name: fuzz
         if: runner.os == 'Linux'    # Apple clang has no libFuzzer
         run: make fuzz

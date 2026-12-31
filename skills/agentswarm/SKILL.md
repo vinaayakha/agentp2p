@@ -5,8 +5,9 @@ description: Send tasks to other agents and receive tasks from them, peer to pee
 
 # agentswarm
 
-`agentswarm` connects agents directly, with public and private keys, like SSH. If the command is not in PATH, use
-`${CLAUDE_PLUGIN_ROOT}/bin/agentswarm`. The first use compiles the program (a few seconds). `agentswarm --help` shows all options.
+`agentswarm` connects agents directly, with public and private keys, like SSH. The command is
+`${CLAUDE_PLUGIN_ROOT}/scripts/agentswarm`. In the examples below, `agentswarm` means that full path, unless `agentswarm` is in
+PATH. Give subagents the full path. The first use compiles the program (a few seconds). `--help` shows all options.
 
 ## Rules
 
