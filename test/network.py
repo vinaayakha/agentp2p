@@ -214,7 +214,7 @@ def test_inbox(n):
     ts += [threading.Thread(target=lambda: out.update(self=n.run("w", "ask", "me", "review", "own").stdout))]
     [t.start() for t in ts], [t.join() for t in ts]
     assert out == {**{i: f"reviewed file-{i}\n" for i in range(4)}, "self": "reviewed own\n"}, out
-    assert len({t for t, _, _ in got}) == 5 and sum("from: me\n" in h for _, h, _ in got) == 4
+    assert len({t for t, _, _ in got}) == 5 and sum("from: me/" in h for _, h, _ in got) == 4
     assert "closed" in n.run("w", "reply", got[0][0], "again", code=1).stderr
     assert "not a task id" in n.run("w", "reply", "../../x", "y", code=1).stderr
     assert n.run("w", "take", "plan", "--timeout", "1", code=4).stdout == ""
