@@ -18,6 +18,7 @@
 typedef struct {
   const char *home, *name, *about;
   int slots;                           // "agent" tasks at the same time
+  bool passive;                        // only be visible: `agentswarm take` gets the tasks
   int (*node_main)(void *ctx);         // runs in a child process
   void *ctx;
 } session_opts;

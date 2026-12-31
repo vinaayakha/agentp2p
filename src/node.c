@@ -703,6 +703,7 @@ static void on_ask(node *n, conn *c, slice b) {
   char *name = sl_dup(k);
   int waiting = 0;
   for (int i = 0; i < n->nserves; i++) waiting += !n->serves[i].p;
+  if (!find_skill(n, name)) sync_sessions(n);       // possibly a session that started now
   if (!allowed(n, &c->peer, name)) {
     keys_pending(n->k, &c->peer, c->name, addr_str(&c->a));
     answer_error(c, number, "permission denied (publickey)");
@@ -724,7 +725,7 @@ static void on_ask(node *n, conn *c, slice b) {
 
 static void call_end(call *k, bool ok, const char *err) {
   k->st = ok ? CALL_OK : CALL_FAILED;
-  if (!ok) snprintf(k->err, sizeof k->err, "%s", err);
+  if (!ok && err != k->err) snprintf(k->err, sizeof k->err, "%s", err);
 }
 static void on_answer(node *n, conn *c, slice b) {
   int64_t number, ok;

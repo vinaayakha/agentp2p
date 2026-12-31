@@ -1,5 +1,5 @@
 // libFuzzer target: everything that a remote agent can send after the handshake.
-// The first byte selects the target. 32 'S' bytes are replaced with a real swarm id.
+// The first byte selects the target. 32 'S' bytes become a real swarm id, 32 'K' bytes the key of the node.
 #include "../src/node.c"
 
 static node *n;
@@ -18,6 +18,8 @@ static void new_node(void) {
     keys_allow(&k, &k.me.pk, true, "all", NULL);    // allow all, so that the fuzzer gets further
   }
   if (n) node_free(n);
+  team_update(k.dir, &k.me, "t", "127.0.0.1:1", NULL, NULL, false);
+  keys_reload(&k);
   n = node_new(&(node_opts){.keys = &k, .name = "fuzz", .no_listen = true, .seed = true});
   piece_def p[2] = {{.name = "a", .skill = "x", .in = "i"}, {.name = "b", .skill = "x", .in = "i", .needs = {0}, .nneeds = 1}};
   swarm *s = node_publish(n, &(job_def){.title = "t", .lease_s = 60, .ttl_s = 86400, .quorum = 1, .open = true, .pieces = p, .npieces = 2});
@@ -36,6 +38,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
   static const char mark[] = "SSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSS";
   for (size_t i = 0; i + 32 <= in.n; i++)
     if (!memcmp(in.p + i, mark, 32)) memcpy(in.p + i, sid.b, 32), i += 31;
+    else if (!memcmp(in.p + i, "KKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKK", 32)) memcpy(in.p + i, n->k->me.pk.b, 32), i += 31;
   slice s = bsl(&in);
   addr from;
   addr_parse("10.0.0.9:7400", &from);
@@ -80,6 +83,15 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
       dht_tick(n->d);
     }
   } else if (be_valid(s) && *s.p == 'd') {          // messages on an open connection
+    static uint64_t other;
+    if (mode == 5) {                                // another connection of a teammate: the target of links
+      conn *t = conn_new(-1, false, &from, &n->k->me.pk);
+      static const uint8_t none[32];
+      crypto_aead_init_x(&t->tx, none, none);
+      t->st = READY;
+      other = t->serial;
+      *PUSH(n->c, n->nc) = t;
+    }
     int fd[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, fd)) abort();
     nonblock(fd[0]);
@@ -98,8 +110,13 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
       buf_free(&j);
     }
     on_message(n, c, s);
+    on_message(n, c, s);                            // the second time, a link of the first message exists
     pump(n, c);
-    conn_free(n->c[--n->nc]);
+    for (int i = 0; i < n->nc; i++) if (n->c[i]->via) carry(n, n->c[i]);
+    (void)other;
+    for (int i = 0; i < n->nc; i++) n->c[i]->dead = "end";
+    sweep(n);
+    if (n->nrelays) abort();                        // no relay can stay without its connections
     while (n->nserves) {
       buf_free(&n->serves[--n->nserves].input);
       free(n->serves[n->nserves].skill);

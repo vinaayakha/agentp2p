@@ -109,7 +109,7 @@ int session_run(const session_opts *o) {
   held *tasks = NULL;
   int ntasks = 0, shown = -1;
   pid_t node = 0;
-  int64_t next_beat = 0, next_node = 0;
+  int64_t next_beat = 0, next_node = 0, next_any = 0;
   snprintf(dir, sizeof dir, "%s/sessions", o->home);
   snprintf(mine, sizeof mine, "%s/%s", dir, o->name);
   snprintf(inbox_dir, sizeof inbox_dir, "%s/inbox", o->home);
@@ -129,7 +129,8 @@ int session_run(const session_opts *o) {
   while (!ended) {
     struct pollfd in = {.fd = 0, .events = POLLIN};
     char skip[4096];
-    if (poll(&in, 1, 150) > 0 && read(0, skip, sizeof skip) <= 0) break;   // the host is gone
+    if (o->passive) poll(NULL, 0, 150);
+    else if (poll(&in, 1, 150) > 0 && read(0, skip, sizeof skip) <= 0) break;   // the host is gone
     int64_t now = mono_ms();
     if (now >= next_beat) {
       next_beat = now + 2000;
@@ -159,8 +160,9 @@ int session_run(const session_opts *o) {
     }
     // One direct task at a time: the conversation of a session does one thing after the other.
     inbox_task t;
-    while ((!direct && inbox_try(inbox_dir, o->name, &t)) || (any < o->slots && inbox_try(inbox_dir, ANY_SESSION, &t))) {
-      if (!strcmp(t.skill, ANY_SESSION)) any++; else direct++;
+    while (!o->passive && ((!direct && inbox_try(inbox_dir, o->name, &t)) ||
+                           (any < o->slots && now >= next_any && inbox_try(inbox_dir, ANY_SESSION, &t)))) {
+      if (!strcmp(t.skill, ANY_SESSION)) next_any = now + 500 * ++any; else direct++;   // idle sessions are first
       printf("task");
       put_z(t.id);
       put_z(t.skill);

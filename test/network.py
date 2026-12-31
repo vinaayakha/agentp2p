@@ -17,7 +17,10 @@ class Net:
         return f"{self.dir}/{a}"
 
     def run(self, a, *args, stdin="", timeout=60, code=0):
+        start = time.time()
         r = subprocess.run([BIN, "--home", self.home(a), *args], input=stdin, capture_output=True, text=True, timeout=timeout)
+        if time.time() - start > 8 and os.environ.get("SLOW"):
+            print(f"slow: {time.time() - start:.1f} s {a} {str(args)[:150]}\n{r.stderr[-1500:]}", flush=True)
         assert "Sanitizer" not in r.stderr and "runtime error" not in r.stderr, r.stderr
         if code is not None:
             assert r.returncode == code, f"{a} {args}: exit {r.returncode}, expected {code}\n{r.stdout}\n{r.stderr}"
@@ -262,9 +265,7 @@ def test_session(n):
     a, b, c = (Session(n, "pc", x, work) for x in ("web-1a", "api-2b", "doc-3c"))
     n.wait(lambda: n.run("pc", "peers").stdout.count("session\t") == 3, "three sessions")
     assert "session\tapi-2b\tabout api-2b\n" in n.run("pc", "peers").stdout
-    n.wait(lambda: os.path.exists(n.home("pc") + "/node.addr"), "a node")
     ask = lambda to, text, **k: n.run("pc", "ask", "me", to, text, "--name", "web-1a", **k).stdout
-    n.wait(lambda: "api-2b" in open(n.home("pc") + "/node.log").read(), "the session skill")
     assert ask("api-2b", "tab\there\nline 2 \\n") == "api-2b did api-2b for web-1a: tab\there\nline 2 \\n\n"
     # A job for all sessions: more than one of them works.
     job = "".join(f"[p{i}] skill=agent\ntext {i}\n" for i in range(8)) + "[end] skill=doc-3c needs=p0,p1,p2,p3,p4,p5,p6,p7\nmerge\n"
@@ -272,12 +273,10 @@ def test_session(n):
     workers = set(re.findall(r"(\S+) did agent", out))
     assert len(workers) >= 2 and "doc-3c did doc-3c" in out and all(f"text {i}" in out for i in range(8)), out
     # The session that runs the node ends. Another one takes over.
-    old = open(n.home("pc") + "/node.addr").read()
     first = next(s for s in (a, b, c) if subprocess.run(["pgrep", "-P", str(s.p.pid)], capture_output=True).stdout)
     first.p.kill()
+    time.sleep(0.3)                                                          # the old node stops
     others = [s for s in (a, b, c) if s is not first]
-    n.wait(lambda: os.path.exists(n.home("pc") + "/node.addr") and open(n.home("pc") + "/node.addr").read() != old, "a new node")
-    time.sleep(1.5)
     assert ask(others[0].name, "again").startswith(others[0].name + " did")
     assert "does not have the skill" in n.run("pc", "ask", "me", "nobody", "x", code=1).stderr
     # A session on another computer needs permission, then it is the same.
@@ -298,7 +297,7 @@ def test_team(n):
         return f"{me} for {sender}: {text}"
 
     hub = Session(n, "hub", "desk-1", work)
-    n.wait(lambda: os.path.exists(n.home("hub") + "/node.addr") and "desk-1" in open(n.home("hub") + "/node.log").read(), "the hub")
+    n.wait(lambda: "desk-1" in n.run("hub", "peers").stdout, "the hub")
     invite = lambda: n.run("hub", "team", "invite", "crew").stdout.strip()
     first = invite()
     n.run("ann", "team", "join", first, "--name", "ann")
@@ -331,6 +330,52 @@ def test_team(n):
     assert "permission denied" in r.stderr, r.stderr
     for s in (ann, ben, hub):
         s.stop()
+
+
+def test_clients(n):
+    """Custom agents in Python and JavaScript, and an agent that has only a shell, work together."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    sys.path.insert(0, here + "/../clients")
+    from agentswarm import Swarm, SwarmError
+
+    n.key("pc")
+    local = ("--listen", "127.0.0.1:0")
+    js = n.file("agent.mjs", f"""
+        import {{ Swarm }} from {json.dumps("file://" + here + "/../clients/agentswarm.mjs")}
+        const s = new Swarm('js-agent', {{ program: {json.dumps(BIN)}, home: {json.dumps(n.home("pc"))}, options: {json.dumps(local)} }})
+        s.onTask(async t => {{
+          if (t.text === 'refuse') throw new Error('no')
+          if (t.text === 'relay') return 'js got: ' + (await s.ask('py-agent', 'from js\\n[x]\\ttab'))
+          return `js(${{t.isDirect}}): ${{t.text}}`
+        }})
+        process.stdin.resume().on('end', () => s.close())
+    """)
+    with Swarm("py-agent", about="python", program=BIN, home=n.home("pc"), options=local) as py:
+        node = subprocess.Popen(["node", js], stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        shell = subprocess.Popen([BIN, "--home", n.home("pc"), "live", "shell-agent", *local], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+        py.on_task(lambda t: f"py({t.direct}) for {t.sender}: {t.text}")
+        n.wait(lambda: {p["name"] for p in py.peers()} == {"py-agent", "js-agent", "shell-agent"}, "three agents")
+        assert py.ask("js-agent", "hello") == "js(true): hello"
+        assert py.ask("js-agent", "relay") == "js got: py(True) for js-agent: from js\n[x]\ttab"
+        try:
+            raise AssertionError(py.ask("js-agent", "refuse"))
+        except SwarmError as e:
+            assert "exit status 1" in str(e)
+
+        def shell_agent():
+            task = re.search(r"task: (\w+)", n.run("pc", "take", "shell-agent").stdout)[1]
+            n.run("pc", "reply", task, stdin="shell did it")
+
+        t = threading.Thread(target=shell_agent)
+        t.start()
+        assert py.ask("shell-agent", "x") == "shell did it"
+        t.join()
+        out = py.share("Mixed job", [{"name": "a", "task": "[one]\n\\[two]"}, {"name": "b", "task": "end", "needs": ["a"], "session": "js-agent"}])
+        assert out.startswith("js(true): end") and "[one]\n\\[two]" in out, out
+        link = py.share("Later", [{"name": "a", "task": "z"}], wait=False)
+        assert py.result(link).endswith(": z")
+        shell.terminate(), node.stdin.close(), shell.wait(15), node.wait(15)
+    assert "agentswarm take NAME" in n.run("pc", "guide").stdout
 
 
 def test_find_any(n):
