@@ -33,6 +33,9 @@ static inline slice bsl(const buf *b) { return (slice){b->p, b->n}; }
 bool sl_eq(slice s, const char *z);
 char *sl_dup(slice s);             // NUL-terminated copy
 
+// Open a lock file. Windows locks the bytes of a file, so the file must not be empty.
+int open_lock(const char *path);
+
 // --- time, randomness ---
 int64_t wall_ms(void);             // signed objects carry this clock
 int64_t mono_ms(void);             // timers use this clock

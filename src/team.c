@@ -129,7 +129,7 @@ void team_update(const char *home, const ident *me, const char *name, const char
   team t = {0};
   // The node and a command can change the list at the same time.
   snprintf(lock, sizeof lock, "%s/teams.lock", home);
-  int fd = open(lock, O_RDWR | O_CREAT, 0600);
+  int fd = open_lock(lock);
   if (fd >= 0) flock(fd, LOCK_EX);
   team_path(home, &me->pk, name, path);
   if (!load(path, &t)) *PUSH(t.m, t.n) = (teammate){.key = me->pk, .name = "owner"};

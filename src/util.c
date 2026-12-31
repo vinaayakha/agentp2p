@@ -83,6 +83,14 @@ char *sl_dup(slice s) {
   return z;
 }
 
+int open_lock(const char *path) {
+  int fd = open(path, O_RDWR | O_CREAT, 0600);
+  if (fd < 0) return -1;
+  fcntl(fd, F_SETFD, FD_CLOEXEC);
+  if (lseek(fd, 0, SEEK_END) == 0 && write(fd, "lock\n", 5) != 5) debug("cannot write %s", path);
+  return fd;
+}
+
 // --- time, randomness ---
 static int64_t clock_ms(clockid_t c) {
   struct timespec t;
