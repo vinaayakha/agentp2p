@@ -117,24 +117,45 @@ async function stayConnected($: EngineInterface, cwd: string) {
 
 type CloudSession = { id: string; title?: string; session_status?: string; environment_kind?: string }
 
+// All texts in a tool result, whatever its shape is.
+function texts(value: unknown): string[] {
+  if (typeof value === 'string') return [value]
+  if (Array.isArray(value)) return value.flatMap(texts)
+  return value !== null && typeof value === 'object' ? Object.values(value).flatMap(texts) : []
+}
+
+// The session records in a text that contains one JSON object.
+function sessionRows(text: string): CloudSession[] {
+  try {
+    const all: CloudSession[] = []
+    const walk = (v: unknown) => {
+      if (v === null || typeof v !== 'object') return
+      const id = (v as CloudSession).id
+      if (typeof id === 'string' && id.startsWith('session_')) all.push(v as CloudSession)
+      else Object.values(v).forEach(walk)
+    }
+    walk(JSON.parse(text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1)))
+    return all
+  } catch {
+    return []
+  }
+}
+
 // The cloud and Remote Control sessions of the user. Only a cloud session has the tool that lists them.
 async function cloudSessions($: EngineInterface): Promise<string[]> {
   try {
     const tool = 'mcp__claude-code-remote__list_sessions'
     const ran = await $.tool.call({ tool, limit: 30, mine: true } as unknown as Parameters<typeof $.tool.call>[0])
     if (ran.deny !== undefined || ran.isError) return []
-    const text = typeof ran.result === 'string' ? ran.result : JSON.stringify(ran.result)
-    const plain = text.includes('\\"id\\"') ? text.replace(/\\"/g, '"') : text
-    const own = await $.env.get('CLAUDE_CODE_REMOTE_SESSION_ID')
-    const found: string[] = []
-    for (const [, row = ''] of plain.matchAll(/(\{"id":"session_\w+".*?\})/g)) {
-      const pick = (key: keyof CloudSession) => new RegExp(`"${key}":"((?:[^"\\\\]|\\\\.)*)"`).exec(row)?.[1] ?? ''
-      const id = pick('id')
-      if (/ARCHIVED/i.test(pick('session_status')) || (own && id.slice(8) === own.replace(/^\w+_/, ''))) continue
-      const kind = pick('environment_kind') === 'bridge' ? 'Remote Control' : 'cloud'
-      found.push(`- ${id}: "${pick('title').slice(0, 80)}" (${kind}, ${pick('session_status').replace('SESSION_STATUS_', '').toLowerCase()})`)
-    }
-    return found
+    const own = (await $.env.get('CLAUDE_CODE_REMOTE_SESSION_ID'))?.replace(/^[a-z]+_/, '')
+    return texts(ran.result)
+      .flatMap(sessionRows)
+      .filter(s => !/ARCHIVED/i.test(s.session_status ?? '') && s.id.replace(/^[a-z]+_/, '') !== own)
+      .map(s => {
+        const kind = s.environment_kind === 'bridge' ? 'Remote Control' : 'cloud'
+        const state = (s.session_status ?? '').replace('SESSION_STATUS_', '').toLowerCase()
+        return `- ${s.id}: ${JSON.stringify((s.title ?? '').slice(0, 80))} (${kind}, ${state || 'unknown'})`
+      })
   } catch {
     return []
   }

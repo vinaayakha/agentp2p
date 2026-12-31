@@ -86,8 +86,8 @@ of these products.
 ## Get the program
 
 The plugin compiles the program from this source at the first start (it needs clang, gcc or cc). For other uses, take
-`agentswarm.com` from the [releases](https://github.com/vinaayakha/agentp2p/releases): one file for Linux, macOS and Windows, on
-x86-64, and for Linux and macOS on ARM64. If a shell does not start it, use `sh ./agentswarm.com`. `agentswarm --help` shows
+`agentswarm.com` from the [releases](https://github.com/vinaayakha/agentp2p/releases): one file for Linux and macOS, on x86-64 and
+ARM64. Windows is not ready. If a shell does not start it, use `sh ./agentswarm.com`. `agentswarm --help` shows
 all commands.
 
 A program can also be a worker, without a live session: `agentswarm node --skill NAME='COMMAND'`. The command reads the task on stdin and
@@ -112,7 +112,7 @@ make fuzz       # fuzz all remote inputs
 make universal  # agentswarm.com, needs cosmocc 5.1.0
 ```
 
-`TEST_LOG=test-data make test` records the test data. GitHub Actions runs the tests on Linux, macOS and Windows, keeps the
+`TEST_LOG=test-data make test` records the test data. GitHub Actions runs the tests on Linux and macOS, keeps the
 data for 90 days, and makes a release for each tag `v*`.
 
 The protocol is in [docs/PROTOCOL.md](docs/PROTOCOL.md). Cryptography is from [Monocypher](https://monocypher.org) 4.0.2

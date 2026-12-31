@@ -87,7 +87,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
@@ -98,11 +98,7 @@ jobs:
         with:
           name: agentswarm
       - name: smoke test
-        if: runner.os != 'Windows'
         run: chmod +x agentswarm.com && python3 test/smoke.py sh ./agentswarm.com
-      - name: smoke test (Windows)
-        if: runner.os == 'Windows'
-        run: python test/smoke.py ./agentswarm.com
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
