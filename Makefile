@@ -10,7 +10,7 @@ SAN     = -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all
 COSMOCC = cosmocc
 VENDOR  = vendor/monocypher.c vendor/monocypher-ed25519.c
 CORE    = src/util.c src/swarm.c
-SRC     = $(CORE) src/dht.c src/keys.c src/conn.c src/proc.c src/inbox.c src/node.c src/main.c
+SRC     = $(CORE) src/dht.c src/team.c src/keys.c src/conn.c src/proc.c src/inbox.c src/session.c src/node.c src/main.c
 HDR     = $(wildcard src/*.h) Makefile
 
 agentswarm: $(SRC) $(VENDOR) $(HDR)

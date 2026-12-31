@@ -86,6 +86,18 @@ void keys_reload(keyring *k) {
     *PUSH(k->grants, k->ngrants) = g;
   }
   if (f) fclose(f);
+  teams_free(k->teams, k->nteams);
+  k->nteams = teams_load(k->dir, &k->me.pk, &k->teams);
+}
+
+const teammate *keys_teammate(const keyring *k, const key32 *who, const team **in) {
+  for (int i = 0; i < k->nteams; i++) {
+    const teammate *m = team_find(&k->teams[i], who);
+    if (!m) continue;
+    if (in) *in = &k->teams[i];
+    return m;
+  }
+  return NULL;
 }
 
 static bool in_list(const char *list, const char *skill) {
@@ -101,14 +113,15 @@ bool keys_allowed(const keyring *k, const key32 *who, const char *skill) {
     const grant *g = &k->grants[i];
     if ((g->any || key_eq(&g->key, who)) && (!g->skills || !skill || in_list(g->skills, skill))) return true;
   }
-  return false;
+  return keys_teammate(k, who, NULL) != NULL;
 }
 
 const char *keys_name(const keyring *k, const key32 *who) {
   if (key_eq(who, &k->me.pk)) return "me";
   for (int i = 0; i < k->ngrants; i++)
     if (!k->grants[i].any && key_eq(&k->grants[i].key, who)) return k->grants[i].name;
-  return key_short(who);
+  const teammate *m = keys_teammate(k, who, NULL);
+  return m ? m->name : key_short(who);
 }
 
 // Copy `file` without the lines whose first word is `key` (or whose word `name_col` is `name`).

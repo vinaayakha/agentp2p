@@ -22,6 +22,10 @@ typedef struct conn {
   int fd;
   uint64_t serial;          // unique in this process; safe to keep after the connection closes
   bool dialer, pinned;      // pinned: `peer` was known before the handshake
+  bool guest;               // the peer is a short command, not a node
+  bool keep;                // do not close when idle
+  uint64_t via;             // 0: TCP. Else: the serial of the connection to the relay
+  int64_t link;             // the number of this link on that connection
   enum { CONNECTING, WAIT_HELLO, WAIT_IDENT, READY } st;
   const char *dead;         // reason, when the connection must close
   addr a;
@@ -45,6 +49,7 @@ typedef struct {
   const ident *me;
   const char *name;
   uint16_t port;
+  bool guest;
   uint8_t run[8];           // random for each process: detects a connection to ourselves
   void *ctx;
   void (*ready)(void *ctx, conn *c);
@@ -57,4 +62,7 @@ short conn_events(const conn *c);
 void conn_io(conn *c, const conn_env *e, short revents);
 void conn_send(conn *c, buf *msg);     // takes the contents of msg
 void conn_flush(conn *c);
+// A link through a relay has no socket. The relay sees only encrypted bytes.
+conn *conn_link(uint64_t via, int64_t link, bool dialer, const key32 *expect);
+void conn_feed(conn *c, const conn_env *e, slice bytes);
 #endif

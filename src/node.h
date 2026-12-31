@@ -44,6 +44,7 @@ typedef struct call {
   key32 who, by;            // target; the agent that answered
   bool any;                 // any trusted agent with this skill
   bool allowed;             // the peer allows us
+  char *secret;             // enter a team with this invitation
   char *skill, *skills;     // request; the skills that the peer told us
   buf input, output;
   char err[256], name[NAME_MAX_LEN + 1];
@@ -53,5 +54,6 @@ typedef struct call {
   int ncands, at, looks;
   bool looking;
 } call;
+call *node_enter(node *n, const key32 *owner, const addr *hub, const char *secret, int64_t limit);
 call *node_call(node *n, const key32 *who, const addr *hint, const char *skill, slice input, int64_t limit);
 #endif

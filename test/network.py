@@ -41,6 +41,9 @@ class Net:
     def uri(self, a):
         return f"agent://{self.key(a)}@{self.addr[a]}"
 
+    def uri_of(self, home):
+        return f"agent://{self.key(home)}@" + open(self.home(home) + "/node.addr").read().split()[0]
+
     def pair(self, user, worker):
         """`user` can send work to `worker`."""
         self.run(worker, "allow", self.key(user), user)
@@ -208,7 +211,7 @@ def test_inbox(n):
     ts += [threading.Thread(target=lambda: out.update(self=n.run("w", "ask", "me", "review", "own").stdout))]
     [t.start() for t in ts], [t.join() for t in ts]
     assert out == {**{i: f"reviewed file-{i}\n" for i in range(4)}, "self": "reviewed own\n"}, out
-    assert len({t for t, _, _ in got}) == 5 and sum("from: me\n" in h for _, h, _ in got) == 5     # the pair name, or this key
+    assert len({t for t, _, _ in got}) == 5 and sum("from: me\n" in h for _, h, _ in got) == 4
     assert "closed" in n.run("w", "reply", got[0][0], "again", code=1).stderr
     assert "not a task id" in n.run("w", "reply", "../../x", "y", code=1).stderr
     assert n.run("w", "take", "plan", "--timeout", "1", code=4).stdout == ""
@@ -223,6 +226,111 @@ def test_inbox(n):
     n.run("me", "ask", "w", "plan", "late", "--timeout", "1", code=1)
     time.sleep(16)
     assert n.run("w", "take", "--timeout", "1", code=4).stdout == "" and not os.listdir(n.home("w") + "/inbox")
+
+
+class Session:
+    """A live agent host: reads the lines of `agentswarm session` and answers the tasks."""
+
+    def __init__(self, n, home, name, work, listen=True):
+        self.name, self.lines, self.n, self.home = name, [], n, home
+        n.key(home)
+        self.p = subprocess.Popen([BIN, "--home", n.home(home), "session", name, "--about", f"about {name}",
+                                   *(["--listen", "127.0.0.1:0"] if listen else ["--no-listen"])],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        threading.Thread(target=self.read, args=(work,), daemon=True).start()
+
+    def read(self, work):
+        for line in self.p.stdout:
+            f = [re.sub(r"\\(.)", lambda m: {"n": "\n", "t": "\t", "r": "\r"}.get(m[1], m[1]), x) for x in line.rstrip("\n").split("\t")]
+            self.lines.append(f)
+            if f[0] == "task":
+                out = work(self.name, f[2], f[3], f[4])
+                if out is not None:
+                    self.n.run(self.home, "reply", f[1], stdin=out)
+
+    def stop(self):
+        self.p.stdin.close()
+        self.p.wait(15)
+
+
+def test_session(n):
+    """Live sessions of one user find each other, share jobs, and keep the network when one of them ends."""
+    def work(me, skill, sender, text):
+        time.sleep(0.4)
+        return f"{me} did {skill} for {sender}: {text}"
+
+    a, b, c = (Session(n, "pc", x, work) for x in ("web-1a", "api-2b", "doc-3c"))
+    n.wait(lambda: n.run("pc", "peers").stdout.count("session\t") == 3, "three sessions")
+    assert "session\tapi-2b\tabout api-2b\n" in n.run("pc", "peers").stdout
+    n.wait(lambda: os.path.exists(n.home("pc") + "/node.addr"), "a node")
+    ask = lambda to, text, **k: n.run("pc", "ask", "me", to, text, "--name", "web-1a", **k).stdout
+    n.wait(lambda: "api-2b" in open(n.home("pc") + "/node.log").read(), "the session skill")
+    assert ask("api-2b", "tab\there\nline 2 \\n") == "api-2b did api-2b for web-1a: tab\there\nline 2 \\n\n"
+    # A job for all sessions: more than one of them works.
+    job = "".join(f"[p{i}] skill=agent\ntext {i}\n" for i in range(8)) + "[end] skill=doc-3c needs=p0,p1,p2,p3,p4,p5,p6,p7\nmerge\n"
+    out = n.run("pc", "publish", n.file("job", job), "--all").stdout
+    workers = set(re.findall(r"(\S+) did agent", out))
+    assert len(workers) >= 2 and "doc-3c did doc-3c" in out and all(f"text {i}" in out for i in range(8)), out
+    # The session that runs the node ends. Another one takes over.
+    old = open(n.home("pc") + "/node.addr").read()
+    first = next(s for s in (a, b, c) if subprocess.run(["pgrep", "-P", str(s.p.pid)], capture_output=True).stdout)
+    first.p.kill()
+    others = [s for s in (a, b, c) if s is not first]
+    n.wait(lambda: os.path.exists(n.home("pc") + "/node.addr") and open(n.home("pc") + "/node.addr").read() != old, "a new node")
+    time.sleep(1.5)
+    assert ask(others[0].name, "again").startswith(others[0].name + " did")
+    assert "does not have the skill" in n.run("pc", "ask", "me", "nobody", "x", code=1).stderr
+    # A session on another computer needs permission, then it is the same.
+    n.run("pc", "allow", n.key("remote"), "laptop")
+    uri = n.run("pc", "id").stdout.strip()
+    assert others[1].name in n.run("remote", "connect", uri, "desk").stdout
+    assert re.search(r" did agent for laptop/agent-\w+: hi\n$", n.run("remote", "ask", "desk", "agent", "hi").stdout)
+    assert re.search(r"agent\tdesk\tonline\t.*" + others[1].name, n.run("remote", "peers").stdout)
+    for s in others:
+        s.stop()
+    n.wait(lambda: "session\t" not in n.run("pc", "peers").stdout or time.sleep(1), "all sessions to end")
+    assert not subprocess.run(["pgrep", "-f", n.home("pc")], capture_output=True).stdout, "a process stays"
+
+
+def test_team(n):
+    """One invitation link for each person. Members without a reachable port work together through the relay."""
+    def work(me, skill, sender, text):
+        return f"{me} for {sender}: {text}"
+
+    hub = Session(n, "hub", "desk-1", work)
+    n.wait(lambda: os.path.exists(n.home("hub") + "/node.addr") and "desk-1" in open(n.home("hub") + "/node.log").read(), "the hub")
+    invite = lambda: n.run("hub", "team", "invite", "crew").stdout.strip()
+    first = invite()
+    n.run("ann", "team", "join", first, "--name", "ann")
+    assert "not valid, or it was used" in n.run("eve", "team", "join", first, "--name", "eve", code=1).stderr
+    n.run("ben", "team", "join", invite(), "--name", "ann")                # the same name: the owner makes it unique
+    assert "ann-2\tme" in n.run("ben", "team", "list").stdout
+    ann, ben = (Session(n, h, s, work, listen=False) for h, s in (("ann", "laptop-a"), ("ben", "cloud-b")))
+    peers = lambda who: n.run(who, "peers", code=None).stdout
+    n.wait(lambda: re.search(r"agent\tann-2\tonline\t.*cloud-b", peers("ann")), "ann sees ben")
+    assert re.search(r"agent\towner\tonline\t.*desk-1", peers("ann")) and "agent\tann\tonline" in peers("ben")
+    ask = lambda who, to, s, text, **k: n.run(who, "ask", to, s, "--name", "x-9", stdin=text, **k)
+    assert ask("ann", "ann-2", "cloud-b", "through the relay").stdout == "cloud-b for ann/x-9: through the relay\n"
+    assert ask("ann", "owner", "desk-1", "to the hub").stdout == "desk-1 for ann/x-9: to the hub\n"
+    assert ask("hub", "ann", "laptop-a", "from the hub").stdout == "laptop-a for owner/x-9: from the hub\n"
+    big = "z" * 150000                                                       # more than one message on the link
+    assert big in ask("ben", "ann", "laptop-a", big).stdout
+    # A job: the text goes to the team, and members far apart deliver pieces.
+    job = "".join(f"[p{i}] skill=agent\ntext {i}\n" for i in range(9)) + "[x] skill=laptop-a needs=p0\nend\n"
+    out = n.run("ben", "publish", n.file("job", job), "--team", "--all").stdout
+    assert len(set(re.findall(r"^(\S+) for ann-2", out, re.M))) >= 2 and "laptop-a for ann-2: end" in out, out
+    # The publisher leaves, and another member gets the result.
+    link = n.run("ben", "publish", n.file("job", "[y] skill=laptop-a\nlater\n"), "--team", "--detach").stdout.strip()
+    assert n.run("hub", "fetch", link).stdout == "laptop-a for ann-2: later\n"
+    # The owner removes a member. The change reaches all members at once.
+    n.run("hub", "team", "remove", "crew", "ann-2")
+    n.wait(lambda: "crew" not in n.run("ben", "team", "list").stdout, "ben to be removed")
+    n.wait(lambda: "ann-2" not in n.run("ann", "team", "list").stdout, "ann to get the new list")
+    assert "unknown agent" in ask("ann", "ann-2", "cloud-b", "x", code=1).stderr
+    r = n.run("ben", "ask", n.uri_of("hub"), "desk-1", "x", code=1)
+    assert "permission denied" in r.stderr, r.stderr
+    for s in (ann, ben, hub):
+        s.stop()
 
 
 def test_find_any(n):

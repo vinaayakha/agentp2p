@@ -30,7 +30,7 @@ conn *conn_new(int fd, bool dialer, const addr *a, const key32 *expect) {
   return c;
 }
 void conn_free(conn *c) {
-  close(c->fd);
+  if (c->fd >= 0) close(c->fd);
   buf_free(&c->in);
   buf_free(&c->out);
   buf_free(&c->queue);
@@ -46,6 +46,7 @@ short conn_events(const conn *c) {
 }
 
 void conn_flush(conn *c) {
+  if (c->via) return;                               // node.c moves these bytes
   while (!c->dead && c->out_at < c->out.n) {
     ssize_t n = send(c->fd, c->out.p + c->out_at, c->out.n - c->out_at, MSG_NOSIGNAL);
     if (n < 0) {
@@ -129,6 +130,7 @@ static void send_ident(conn *c, const conn_env *e) {
   buf m = {0};
   sign_msg(e->me, c->dialer ? DOM_DIALER : DOM_LISTENER, proof_text(c, c->dialer, &c->peer, t), sig);
   buf_c(&m, 'd');
+  put_ki(&m, "g", e->guest);
   put_ks(&m, "k", e->me->pk.b, 32);
   put_kz(&m, "n", e->name);
   put_ki(&m, "p", e->port);
@@ -142,7 +144,7 @@ static void send_ident(conn *c, const conn_env *e) {
 static const char *check_ident(conn *c, const conn_env *e, slice m) {
   key32 k;
   slice name, run, sig;
-  int64_t port;
+  int64_t port, guest = 0;
   uint8_t t[96];
   if (!be_valid(m) || !get_key(m, "k", &k) || !get_str(m, "n", &name) || !get_int(m, "p", &port) ||
       !get_str(m, "r", &run) || !get_str(m, "s", &sig) || sig.n != 64 || run.n != 8 || port < 0 || port > 65535)
@@ -153,6 +155,8 @@ static const char *check_ident(conn *c, const conn_env *e, slice m) {
   if (c->pinned && !key_eq(&k, &c->peer)) return "KEY MISMATCH: a different agent is at this address";
   c->peer = k;
   c->port = (uint16_t)port;
+  get_int(m, "g", &guest);
+  c->guest = guest != 0;
   snprintf(c->name, sizeof c->name, "%.*s", name_ok(name) ? (int)name.n : 5, name_ok(name) ? (const char *)name.p : "agent");
   return NULL;
 }
@@ -203,6 +207,20 @@ static void parse(conn *c, const conn_env *e) {
     memmove(c->in.p, c->in.p + at, c->in.n - at);
     c->in.n -= at;
   }
+}
+
+conn *conn_link(uint64_t via, int64_t link, bool dialer, const key32 *expect) {
+  conn *c = conn_new(-1, dialer, &(addr){0}, expect);
+  c->via = via;
+  c->link = link;
+  c->st = WAIT_HELLO;
+  if (dialer) send_hello(c);
+  return c;
+}
+void conn_feed(conn *c, const conn_env *e, slice bytes) {
+  buf_add(&c->in, bytes.p, bytes.n);
+  c->heard = mono_ms();
+  parse(c, e);
 }
 
 void conn_io(conn *c, const conn_env *e, short re) {

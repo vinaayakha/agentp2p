@@ -14,6 +14,7 @@ typedef struct { key32 id; addr a; } peer;
 
 #define COUNT(a) ((int)(sizeof(a) / sizeof((a)[0])))
 #define NAME_MAX_LEN 32
+#define SENDER_LEN (2 * NAME_MAX_LEN + 2)      // "agent/session"
 
 // --- memory (abort on out-of-memory) ---
 void *xmalloc(size_t n);

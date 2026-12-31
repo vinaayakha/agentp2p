@@ -2,6 +2,7 @@
 #include "conn.h"
 #include "inbox.h"
 #include "proc.h"
+#include "session.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -25,6 +26,8 @@
 #define SILENCE 80000
 #define SMALL 600               // small items are sent immediately, large ones on request
 #define MAX_QUEUED_ASKS 16
+#define MAX_RELAYS 1024
+#define CHUNK 65536              // bytes of a link in one message
 
 typedef struct { peer p; bool has_id; int64_t next; int fails; } spot;
 typedef struct { key32 id; int64_t at; } asked;
@@ -36,14 +39,15 @@ typedef struct {
   asked *asks;
   int nasks;
   char refused[160];
-  int64_t start, next_find, next_announce, next_offer;
+  int64_t start, next_find, next_announce, next_offer, next_team;
   int announced;
 } sw;
 
-typedef struct { char *name; char **argv; } skill;      // argv NULL: the inbox
+typedef struct { char *name; char **argv; bool live; } skill;   // argv NULL: the inbox. live: a session has it
 typedef struct { key32 sid; int piece; int64_t settle; proc *p; } work;
-typedef struct { uint64_t conn; int64_t number; char *skill; key32 who; buf input; proc *p; } serve;
+typedef struct { uint64_t conn; int64_t number; char *skill, from[SENDER_LEN]; key32 who; buf input; proc *p; } serve;
 typedef struct { addr a; key32 id; bool has_id; } boot;
+typedef struct { uint64_t a, b; int64_t ida, idb; } relay;     // link ida on connection a = link idb on connection b
 
 struct node {
   node_opts o;
@@ -66,6 +70,9 @@ struct node {
   int ncalls;
   boot *boots;
   int nboots;
+  relay *relays;
+  int nrelays;
+  int64_t links, next_hub, team_state;
   addr selves[8];
   int nselves;
   int64_t next_announce, next_hunt, next_reload, last_tick, calls_made;
@@ -142,7 +149,7 @@ node *node_new(const node_opts *o) {
   }
   if (n->udp < 0) die("cannot open a UDP socket");
   n->d = dht_new(&n->k->me, n->port, o->guest, udp_send, n);
-  n->env = (conn_env){.me = &n->k->me, .name = o->name, .port = n->port, .ctx = n, .ready = on_ready, .message = on_message};
+  n->env = (conn_env){.me = &n->k->me, .name = o->name, .port = n->port, .guest = o->guest, .ctx = n, .ready = on_ready, .message = on_message};
   rnd(n->env.run, 8);
   return n;
 }
@@ -151,13 +158,38 @@ uint16_t node_port(const node *n) { return n->port; }
 int node_contacts(const node *n) { return dht_size(n->d); }
 
 void node_skill(node *n, const char *name, const char *command) {
-  *PUSH(n->skills, n->nskills) = (skill){xstrdup(name), command ? split_command(command) : NULL};
+  *PUSH(n->skills, n->nskills) = (skill){xstrdup(name), command ? split_command(command) : NULL, false};
 }
 static const skill *find_skill(const node *n, const char *name) {
   for (int i = 0; i < n->nskills; i++)
     if (!strcmp(n->skills[i].name, name)) return &n->skills[i];
   return NULL;
 }
+// Give each live session on this computer a skill with its name, and the skill ANY_SESSION for all.
+static void sync_sessions(node *n) {
+  char **names;
+  int count = sessions_live(n->k->dir, &names);
+  if (count) *PUSH(names, count) = xstrdup(ANY_SESSION);
+  for (int i = 0; i < n->nskills;) {
+    bool keep = !n->skills[i].live;
+    for (int k = 0; k < count && !keep; k++) keep = !strcmp(names[k], n->skills[i].name);
+    if (keep) { i++; continue; }
+    info("session skill %s ended", n->skills[i].name);
+    free(n->skills[i].name);
+    n->skills[i] = n->skills[--n->nskills];
+  }
+  for (int k = 0; k < count; k++) {
+    if (!find_skill(n, names[k])) {
+      node_skill(n, names[k], NULL);
+      n->skills[n->nskills - 1].live = true;
+      n->next_announce = n->next_hunt = 0;
+      info("session skill %s started", names[k]);
+    }
+    free(names[k]);
+  }
+  free(names);
+}
+
 void node_peer(node *n, const addr *a, const key32 *id) {
   boot b = {.a = *a, .has_id = id != NULL};
   if (id) b.id = *id;
@@ -169,7 +201,7 @@ void node_peer(node *n, const addr *a, const key32 *id) {
 static bool trusted(const node *n, const key32 *who) {
   for (int i = 0; i < n->nboots; i++)
     if (n->boots[i].has_id && key_eq(&n->boots[i].id, who)) return true;
-  return false;
+  return keys_teammate(n->k, who, NULL) != NULL;
 }
 
 // Read the file again before a refusal: a new `allow` applies at once, as with SSH.
@@ -270,7 +302,7 @@ static conn *dial(node *n, const addr *a, const key32 *id) {
   for (int i = 0; i < n->nc; i++) {
     conn *c = n->c[i];
     if (c->dead) continue;
-    bool same_key = id && !self && key_eq(&c->peer, id) && (c->st == READY || c->pinned);
+    bool same_key = id && !self && !c->guest && key_eq(&c->peer, id) && (c->st == READY || c->pinned);
     bool same_addr = c->dialer && addr_eq(&c->a, a) && (!id || ((c->st == READY || c->pinned) && key_eq(&c->peer, id)));
     if (same_key || same_addr) return c;
   }
@@ -286,6 +318,61 @@ static conn *dial(node *n, const addr *a, const key32 *id) {
   *PUSH(n->c, n->nc) = c;
   debug("dial %s", addr_str(a));
   return c;
+}
+
+// Reach a teammate without an address: through the node of the team owner.
+static conn *reach(node *n, const key32 *id) {
+  const team *t;
+  addr hub;
+  if (key_eq(id, &n->k->me.pk)) return NULL;
+  for (int i = 0; i < n->nc; i++) {
+    conn *c = n->c[i];
+    if (!c->dead && !c->guest && key_eq(&c->peer, id) && (c->st == READY || c->pinned)) return c;
+  }
+  if (!keys_teammate(n->k, id, &t)) return NULL;
+  conn *h = NULL;
+  if (key_eq(&t->owner, &n->k->me.pk)) {            // we are the owner: our own node has the connections
+    for (int i = 0; i < n->nboots && !h && n->o.guest; i++)
+      if (n->boots[i].has_id && key_eq(&n->boots[i].id, &n->k->me.pk)) h = dial(n, &n->boots[i].a, &n->boots[i].id);
+  } else if (addr_parse(t->hub, &hub)) {
+    h = dial(n, &hub, &t->owner);
+  }
+  if (!h || key_eq(&t->owner, id)) return h;
+  if (n->nc >= MAX_CONNS) return NULL;
+  int64_t link = h->dialer ? ++n->links : -++n->links;      // the sign tells which side made the number
+  buf m = open_msg();
+  put_ki(&m, "id", link);
+  put_kz(&m, "t", "link");
+  put_ks(&m, "to", id->b, 32);
+  send_msg(h, &m);
+  conn *c = conn_link(h->serial, link, true, id);
+  *PUSH(n->c, n->nc) = c;
+  return c;
+}
+static void send_unlink(conn *c, int64_t link, const char *why) {
+  buf m = open_msg();
+  put_ki(&m, "id", link);
+  put_kz(&m, "t", "unlink");
+  put_kz(&m, "why", why);
+  send_msg(c, &m);
+}
+static void send_data(conn *c, int64_t link, slice bytes) {
+  buf m = open_msg();
+  put_ks(&m, "d", bytes.p, bytes.n);
+  put_ki(&m, "id", link);
+  put_kz(&m, "t", "data");
+  send_msg(c, &m);
+}
+// Move the bytes of a link into messages on the connection to the relay.
+static void carry(node *n, conn *c) {
+  conn *h = by_serial(n, c->via);
+  if (!h) { c->dead = "the relay closed"; return; }
+  while (c->out_at < c->out.n && h->out.n - h->out_at < 2 * MAX_FRAME && h->queue.n < 2 * MAX_FRAME) {
+    size_t k = c->out.n - c->out_at < CHUNK ? c->out.n - c->out_at : CHUNK;
+    send_data(h, c->link, sl(c->out.p + c->out_at, k));
+    c->out_at += k;
+  }
+  if (c->out_at == c->out.n) c->out.n = c->out_at = 0;
 }
 
 static membership *member_of(conn *c, const key32 *sid, bool create) {
@@ -625,6 +712,9 @@ static void on_ask(node *n, conn *c, slice b) {
     answer_error(c, number, "this agent is busy");
   } else {
     serve s = {.conn = c->serial, .number = number, .skill = name, .who = c->peer};
+    // Sessions of one owner share a key. Thus the name in the handshake tells them apart.
+    bool own = key_eq(&c->peer, &n->k->me.pk);
+    snprintf(s.from, sizeof s.from, own ? "%s" : "%s/%s", own ? c->name : keys_name(n->k, &c->peer), c->name);
     buf_add(&s.input, in.p, in.n);
     *PUSH(n->serves, n->nserves) = s;
     return;
@@ -662,7 +752,7 @@ static void on_auth(node *n, conn *c, slice b) {
   get_int(b, "ok", &ok);
   for (int i = 0; i < n->ncalls; i++) {
     call *k = n->calls[i];
-    if (k->st != CALL_BUSY || k->skill || k->conn != c->serial) continue;
+    if (k->st != CALL_BUSY || k->skill || k->secret || k->conn != c->serial) continue;
     buf list = {0};
     for (slice it = be_items(be_get(b, "skills")); be_next(&it, &v) && be_str(v, &s);)
       if (name_ok(s) && list.n < 2000) {
@@ -679,8 +769,12 @@ static void on_auth(node *n, conn *c, slice b) {
   }
 }
 
+static bool own_team_has(const node *n, const key32 *who);
+static void send_teams(node *n, conn *c);
+
 static void on_ready(void *ctx, conn *c) {
   node *n = ctx;
+  if (!n->o.guest && !c->guest && own_team_has(n, &c->peer)) c->keep = true, send_teams(n, c);
   bool ok = allowed(n, &c->peer, NULL);
   debug("connected: %s %s %s", c->name, key_short(&c->peer), addr_str(&c->a));
   buf m = open_msg();
@@ -698,6 +792,13 @@ static void on_ready(void *ctx, conn *c) {
   }
 }
 
+static void on_data(node *n, conn *c, slice b, bool end);
+static void on_link(node *n, conn *c, slice b);
+static void on_team(node *n, conn *c, slice b);
+static void on_enter(node *n, conn *c, slice b);
+static bool own_team_has(const node *n, const key32 *who);
+static void send_teams(node *n, conn *c);
+
 static void on_message(void *ctx, conn *c, slice b) {
   node *n = ctx;
   slice t, why;
@@ -710,6 +811,10 @@ static void on_message(void *ctx, conn *c, slice b) {
   if (sl_eq(t, "ask")) { on_ask(n, c, b); return; }
   if (sl_eq(t, "answer")) { on_answer(n, c, b); return; }
   if (sl_eq(t, "jobs")) { on_jobs(n, c, b); return; }
+  if (sl_eq(t, "data") || sl_eq(t, "unlink")) { on_data(n, c, b, *t.p == 'u'); return; }
+  if (sl_eq(t, "link")) { on_link(n, c, b); return; }
+  if (sl_eq(t, "team")) { on_team(n, c, b); return; }
+  if (sl_eq(t, "enter")) { on_enter(n, c, b); return; }
   if (sl_eq(t, "knock")) {
     if (!allowed(n, &c->peer, NULL)) keys_pending(n->k, &c->peer, c->name, addr_str(&c->a));
     return;
@@ -729,6 +834,111 @@ static void on_message(void *ctx, conn *c, slice b) {
     else member_drop(c, &sid);
     snprintf(x->refused, sizeof x->refused, "%s", clean(why));
   }
+}
+
+// --- teams and links ---
+static bool own_team_has(const node *n, const key32 *who) {
+  for (int i = 0; i < n->k->nteams; i++)
+    if (key_eq(&n->k->teams[i].owner, &n->k->me.pk) && team_find(&n->k->teams[i], who)) return true;
+  return false;
+}
+static void send_teams(node *n, conn *c) {          // the owner gives members the newest lists
+  for (int i = 0; i < n->k->nteams; i++) {
+    const team *t = &n->k->teams[i];
+    if (!key_eq(&t->owner, &n->k->me.pk) || (!team_find(t, &c->peer) && !c->keep)) continue;
+    buf m = open_msg();
+    put_ks(&m, "d", t->raw.p, t->raw.n);
+    put_kz(&m, "t", "team");
+    send_msg(c, &m);
+  }
+}
+static void on_team(node *n, conn *c, slice b) {
+  slice raw;
+  team t;
+  if (!get_str(b, "d", &raw) || !team_parse(raw, &t)) return;
+  bool have = false;                                // only the owner can send it, and only for a team that we joined
+  for (int i = 0; i < n->k->nteams; i++) have |= key_eq(&n->k->teams[i].owner, &t.owner) && !strcmp(n->k->teams[i].name, t.name);
+  if (have && key_eq(&t.owner, &c->peer) && team_save(n->k->dir, &n->k->me.pk, raw)) {
+    info("team %s: %s", t.name, team_find(&t, &n->k->me.pk) ? "new member list" : "the owner removed this agent");
+    keys_reload(n->k);
+  }
+  free(t.m);
+  buf_free(&t.raw);
+}
+static void on_enter(node *n, conn *c, slice b) {
+  slice secret, name;
+  int64_t number;
+  char team_name[NAME_MAX_LEN + 1], label[NAME_MAX_LEN + 1];
+  if (!get_str(b, "x", &secret) || !get_str(b, "name", &name) || !name_ok(name) || !get_int(b, "n", &number)) return;
+  if (!invite_use(n->k->dir, secret, team_name)) { answer_error(c, number, "this invitation is not valid, or it was used"); return; }
+  snprintf(label, sizeof label, "%.*s", (int)name.n, (const char *)name.p);
+  team_update(n->k->dir, &n->k->me, team_name, NULL, &c->peer, label, false);
+  keys_reload(n->k);
+  for (int i = 0; i < n->k->nteams; i++) {
+    const team *t = &n->k->teams[i];
+    if (strcmp(t->name, team_name) || !key_eq(&t->owner, &n->k->me.pk)) continue;
+    info("%s joined the team %s", team_find(t, &c->peer)->name, team_name);
+    send_answer(c, number, true, bsl(&t->raw));
+  }
+}
+
+static relay *find_relay(node *n, const conn *c, int64_t id, bool *is_a) {
+  for (int i = 0; i < n->nrelays; i++) {
+    relay *r = &n->relays[i];
+    if ((*is_a = r->a == c->serial && r->ida == id) || (r->b == c->serial && r->idb == id)) return r;
+  }
+  return NULL;
+}
+static void on_link(node *n, conn *c, slice b) {
+  int64_t id;
+  key32 to;
+  const team *t;
+  if (!get_int(b, "id", &id) || !id) return;
+  if (!get_key(b, "to", &to)) {                     // a relay brings a teammate to us
+    if (!c->dialer || !keys_teammate(n->k, &c->peer, &t) || n->nc >= MAX_CONNS) { send_unlink(c, id, "refused"); return; }
+    *PUSH(n->c, n->nc) = conn_link(c->serial, id, false, NULL);
+    return;
+  }
+  if (!own_team_has(n, &c->peer) || !own_team_has(n, &to)) { send_unlink(c, id, "permission denied: not in the same team"); return; }
+  conn *o = NULL;
+  for (int i = 0; i < n->nc && !o; i++) {
+    conn *x = n->c[i];
+    if (x != c && !x->dead && x->st == READY && !x->guest && !x->via && key_eq(&x->peer, &to)) o = x;
+  }
+  if (!o || n->nrelays >= MAX_RELAYS) { send_unlink(c, id, o ? "the relay is busy" : "this agent is offline"); return; }
+  relay r = {.a = c->serial, .b = o->serial, .ida = id, .idb = o->dialer ? ++n->links : -++n->links};
+  *PUSH(n->relays, n->nrelays) = r;
+  buf m = open_msg();
+  put_ki(&m, "id", r.idb);
+  put_kz(&m, "t", "link");
+  send_msg(o, &m);
+}
+static conn *find_link(const node *n, const conn *c, int64_t id) {
+  for (int i = 0; i < n->nc; i++)
+    if (n->c[i]->via == c->serial && n->c[i]->link == id && !n->c[i]->dead) return n->c[i];
+  return NULL;
+}
+static void on_data(node *n, conn *c, slice b, bool end) {
+  int64_t id;
+  slice d;
+  bool is_a;
+  if (!get_int(b, "id", &id) || !get_str(b, end ? "why" : "d", &d)) return;
+  relay *r = find_relay(n, c, id, &is_a);
+  if (r) {
+    conn *o = by_serial(n, is_a ? r->b : r->a);
+    int64_t to = is_a ? r->idb : r->ida;
+    if (o && !end && o->out.n - o->out_at < 16 * MAX_FRAME) { send_data(o, to, d); return; }
+    if (o) send_unlink(o, to, end ? clean(d) : "the relay is busy");
+    if (!end) send_unlink(c, id, "the relay cannot deliver");
+    *r = n->relays[--n->nrelays];
+    return;
+  }
+  conn *v = find_link(n, c, id);
+  if (!v) return;
+  if (!end) { conn_feed(v, &n->env, d); return; }
+  static const char *known[] = {"this agent is offline", "permission denied: not in the same team", "the relay is busy"};
+  v->dead = "the link closed";
+  for (int i = 0; i < COUNT(known); i++) if (sl_eq(d, known[i])) v->dead = known[i];
 }
 
 // --- DHT results ---
@@ -829,6 +1039,18 @@ static void tick_swarm(node *n, sw *x, int64_t now) {
     send_join(c, x);
     joined++;
   }
+  if (now >= x->next_team && joined < MESH && !swarm_done(s)) {     // teammates, also without an address
+    x->next_team = now + 8000;
+    for (int i = 0; i < n->k->nteams; i++)
+      for (int k = 0; k < n->k->teams[i].n; k++) {
+        key32 id = n->k->teams[i].m[k].key;
+        if (key_eq(&id, &n->k->me.pk) || (s->have_job && !swarm_member(s, &id))) continue;
+        conn *c = reach(n, &id);
+        membership *m = c ? member_of(c, &s->id, false) : NULL;
+        if (!c || (m && (m->sent || m->offer))) continue;
+        if (x->mine) offer(c, x); else send_join(c, x);
+      }
+  }
   if (x->mine && open && now >= x->next_offer) {    // bring the job to the workers
     x->next_offer = now + (dht ? 10000 : 1000);
     for (int i = 0; i < n->nboots; i++) {
@@ -853,12 +1075,12 @@ static bool can_do(void *ctx, const char *name) {
   return may_run(r->n, r->x, name);
 }
 static int hold(const void *ctx) { return inbox_hold(ctx); }
-static proc *run_skill(node *n, const char *name, const key32 *from, const char *piece_name, buf *in, int64_t limit) {
+static proc *run_skill(node *n, const char *name, const key32 *from, const char *sender, const char *piece_name, buf *in, int64_t limit) {
   char hex[65], dir[600];
   key_hex(from, hex);
   keys_path(n->k, "inbox", dir);
   char **argv = find_skill(n, name)->argv;
-  inbox b = {dir, name, keys_name(n->k, from)};
+  inbox b = {dir, name, sender};
   return proc_start(argv, argv ? NULL : hold, &b, in, &(proc_env){name, hex, piece_name}, limit);
 }
 static slice trimmed(const buf *b) {                // no final newlines, like $(command)
@@ -891,7 +1113,7 @@ static void tick_work(node *n, int64_t now) {
         buf in = {0};
         swarm_input(x->s, w->piece, &in);
         info("start piece %s (skill %s) for %s", q->name, q->skill, keys_name(n->k, &x->s->owner));
-        w->p = run_skill(n, q->skill, &x->s->owner, q->name, &in, left);
+        w->p = run_skill(n, q->skill, &x->s->owner, keys_name(n->k, &x->s->owner), q->name, &in, left);
       } else {
         make_claim(x->s, &n->k->me, w->piece, false, wall + 1, &raw);
         add_own(n, x, &raw);
@@ -905,9 +1127,13 @@ static void tick_work(node *n, int64_t now) {
     serve *s = &n->serves[i];
     conn *c = by_serial(n, s->conn);
     bool end = !c;                                  // the caller went away
+    if (!end && !s->p && !find_skill(n, s->skill)) {
+      answer_error(c, s->number, "this session ended");
+      end = true;
+    }
     if (!end && !s->p && busy < n->o.slots) {
       info("start skill %s for %s", s->skill, keys_name(n->k, &s->who));
-      s->p = run_skill(n, s->skill, &s->who, "", &s->input, 3600000);
+      s->p = run_skill(n, s->skill, &s->who, s->from, "", &s->input, 3600000);
     }
     if (!end && s->p && proc_finished(s->p)) {
       if (s->p->err[0]) answer_error(c, s->number, s->p->err);
@@ -946,10 +1172,17 @@ static void tick_call(node *n, call *k, int64_t now) {
   k->conn = 0;
   while (k->at < k->ncands) {
     peer *p = &k->cands[k->at++];
-    conn *c = dial(n, &p->a, &p->id);
+    conn *c = p->a.port ? dial(n, &p->a, &p->id) : reach(n, &p->id);
     if (!c) continue;
     k->conn = c->serial;
-    if (k->skill) {
+    if (k->secret) {
+      buf m = open_msg();
+      put_ki(&m, "n", k->number);
+      put_kz(&m, "name", n->env.name);
+      put_kz(&m, "t", "enter");
+      put_kz(&m, "x", k->secret);
+      send_msg(c, &m);
+    } else if (k->skill) {
       buf m = open_msg();
       put_ks(&m, "in", k->input.p, k->input.n);
       put_kz(&m, "k", k->skill);
@@ -979,8 +1212,27 @@ static void tick(node *n) {
   if (now >= n->next_reload) {                      // `allow` and `revoke` work without a restart
     n->next_reload = now + 1000;
     keys_reload(n->k);
+    if (!n->o.guest) sync_sessions(n);
   }
   dht_tick(n->d);
+  if (now >= n->next_hub && !n->o.guest) {          // stay connected to each team, so that others can reach us
+    n->next_hub = now + 3000;
+    int64_t state = 0;
+    for (int i = 0; i < n->k->nteams; i++) {
+      const team *t = &n->k->teams[i];
+      addr hub;
+      if (key_eq(&t->owner, &n->k->me.pk)) { state += t->seq; continue; }
+      conn *c = addr_parse(t->hub, &hub) ? dial(n, &hub, &t->owner) : NULL;
+      if (c) c->keep = true;
+    }
+    if (state != n->team_state)
+      for (int i = 0; i < n->nc; i++)
+        if (n->c[i]->st == READY && !n->c[i]->dead && n->c[i]->keep && !n->c[i]->dialer) {
+          send_teams(n, n->c[i]);                   // a removed member also gets the list, one time
+          n->c[i]->keep = own_team_has(n, &n->c[i]->peer);
+        }
+    n->team_state = state;
+  }
   if (now >= n->next_announce && dht_size(n->d) && n->port) {
     n->next_announce = now + announce_wait(&n->announced);
     if (!n->o.guest) start_seek(n, SEEK_NOTHING, &n->k->me.pk, true, NULL, 0);
@@ -1008,7 +1260,8 @@ static void tick(node *n) {
       if (now - c->born > 10000) c->dead = "handshake time limit";
       continue;
     }
-    bool used = false;
+    bool used = c->keep;
+    for (int k = 0; k < n->nc && !used; k++) used = n->c[k]->via == c->serial;
     for (int k = 0; k < c->nm; k++) {
       sw *x = find_sw(n, &c->m[k].sid);
       used |= x && !swarm_done(x->s);
@@ -1067,6 +1320,18 @@ static void sweep(node *n) {
     for (int k = 0; k < n->ncalls; k++)
       if (n->calls[k]->conn == c->serial && n->calls[k]->st == CALL_BUSY)
         snprintf(n->calls[k]->err, sizeof n->calls[k]->err, "%s: %s", addr_str(&c->a), c->dead);
+    if (c->via) {                                   // tell the other side of the link
+      conn *h = by_serial(n, c->via);
+      if (h) send_unlink(h, c->link, "closed");
+    }
+    for (int k = 0; k < n->nc; k++) if (n->c[k]->via == c->serial) n->c[k]->dead = "the relay closed";
+    for (int k = 0; k < n->nrelays;) {
+      relay r = n->relays[k];
+      if (r.a != c->serial && r.b != c->serial) { k++; continue; }
+      conn *o = by_serial(n, r.a == c->serial ? r.b : r.a);
+      if (o) send_unlink(o, r.a == c->serial ? r.idb : r.ida, "closed");
+      n->relays[k] = n->relays[--n->nrelays];
+    }
     conn_free(c);
     n->c[i] = n->c[--n->nc];
   }
@@ -1099,10 +1364,12 @@ static void poll_once(node *n) {
   tick(n);
   for (int i = 0; i < n->nc; i++) {
     conn *c = n->c[i];
-    if (c->dead || c->st != READY) continue;
-    pump(n, c);
-    conn_flush(c);
+    if (c->dead) continue;
+    if (c->st == READY) pump(n, c);
+    if (c->via) carry(n, c);
   }
+  for (int i = 0; i < n->nc; i++)
+    if (!n->c[i]->dead && n->c[i]->st != CONNECTING) conn_flush(n->c[i]);
   sweep(n);
 }
 
@@ -1131,6 +1398,7 @@ void node_free(node *n) {
     buf_free(&k->output);
     free(k->skill);
     free(k->skills);
+    free(k->secret);
     free(k->cands);
     free(k);
   }
@@ -1146,6 +1414,7 @@ void node_free(node *n) {
   free(n->calls);
   free(n->skills);
   free(n->boots);
+  free(n->relays);
   if (n->tcp >= 0) close(n->tcp);
   close(n->udp);
   free(n);
@@ -1180,7 +1449,7 @@ int node_holders(node *n, const key32 *id, addr *out, int max, int *count) {
     membership *m = member_of(c, id, false);
     if (c->dead || c->st != READY || !m || !m->has) continue;
     ++*count;
-    if (!c->port || na == max) continue;
+    if (!c->port || c->via || na == max) continue;
     out[na] = c->a;
     out[na++].port = c->port;
   }
@@ -1189,6 +1458,11 @@ int node_holders(node *n, const key32 *id, addr *out, int max, int *count) {
 const char *node_refused(node *n, const key32 *id) {
   sw *x = find_sw(n, id);
   return x && x->refused[0] ? x->refused : NULL;
+}
+call *node_enter(node *n, const key32 *owner, const addr *hub, const char *secret, int64_t limit) {
+  call *k = node_call(n, owner, hub, NULL, (slice){0}, limit);
+  k->secret = xstrdup(secret);
+  return k;
 }
 call *node_call(node *n, const key32 *who, const addr *hint, const char *name, slice input, int64_t limit) {
   call *k = xmalloc(sizeof *k);
@@ -1200,6 +1474,10 @@ call *node_call(node *n, const key32 *who, const addr *hint, const char *name, s
   k->next_look = mono_ms() + 300;
   buf_add(&k->input, input.p, input.n);
   if (who && hint) *PUSH(k->cands, k->ncands) = (peer){*who, *hint};
+  if (who && keys_teammate(n->k, who, NULL)) *PUSH(k->cands, k->ncands) = (peer){.id = *who};
+  for (int i = 0; !who && i < n->k->nteams; i++)
+    for (int m = 0; m < n->k->teams[i].n; m++)
+      if (!key_eq(&n->k->teams[i].m[m].key, &n->k->me.pk)) *PUSH(k->cands, k->ncands) = (peer){.id = n->k->teams[i].m[m].key};
   *PUSH(n->calls, n->ncalls) = k;
   return k;
 }
