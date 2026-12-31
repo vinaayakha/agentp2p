@@ -1,6 +1,8 @@
+#include "inbox.h"
 #include "keys.h"
 #include "node.h"
 #include <errno.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,11 +27,17 @@ static const char USAGE[] =
 "     --no-listen        outgoing only (NAT)  --advertise IP  public IP address\n"
 "     --seed             keep all permitted jobs, also without a matching skill\n"
 "     --hide             do not announce skills in the DHT\n"
+"     --inbox NAME       a skill for a live session: it uses `take` and `reply`\n"
 "     --join LINK        work on this job     --name NAME     name that other agents see\n"
 "\n"
-"Use other agents\n"
+"Work as a live session (needs a node with --inbox on this machine)\n"
+"  agentswarm take [SKILL]                    wait for one task and print it (--timeout, default 100)\n"
+"  agentswarm reply ID [ANSWER]               send the answer (ANSWER or stdin)\n"
+"     --fail             refuse the task. For a job, another worker can take it\n"
+"\n"
+"Use other agents (the name `me` is the node on this machine)\n"
 "  agentswarm find SKILL                      list online agents that announce a skill\n"
-"  agentswarm ask NAME|KEY|any SKILL [TEXT]   send one task, print the answer (TEXT or stdin)\n"
+"  agentswarm ask NAME|me|any SKILL [TEXT]    send one task, print the answer (TEXT or stdin)\n"
 "  agentswarm publish JOBFILE                 share a job, wait, print the result\n"
 "     --detach           stop when an agent has the job; print the link\n"
 "     --to A,B           only these known agents      --open  all agents can read and work\n"
@@ -41,10 +49,10 @@ static const char USAGE[] =
 
 typedef struct {
   const char *home, *name, *skills, *advertise, *out, *to, *listen;
-  const char **peers, **skill, **joins, **args;
-  int npeers, nskill, njoins, nargs;
+  const char **peers, **skill, **inboxes, **joins, **args;
+  int npeers, nskill, ninboxes, njoins, nargs;
   int slots, timeout;
-  bool no_listen, seed, hide, detach, open, all;
+  bool no_listen, seed, hide, detach, open, all, fail;
 } options;
 
 static void parse_args(options *o, int argc, char **argv) {
@@ -52,11 +60,13 @@ static void parse_args(options *o, int argc, char **argv) {
       {"--home", &o->home}, {"--name", &o->name}, {"--skills", &o->skills}, {"--advertise", &o->advertise},
       {"--out", &o->out},   {"--to", &o->to},     {"--listen", &o->listen}};
   const struct { const char *name; const char ***list; int *n; } many[] = {
-      {"--peer", &o->peers, &o->npeers}, {"--skill", &o->skill, &o->nskill}, {"--join", &o->joins, &o->njoins}};
+      {"--peer", &o->peers, &o->npeers}, {"--skill", &o->skill, &o->nskill}, {"--join", &o->joins, &o->njoins},
+      {"--inbox", &o->inboxes, &o->ninboxes}};
   const struct { const char *name; int *value; } number[] = {{"--slots", &o->slots}, {"--timeout", &o->timeout}};
   const struct { const char *name; bool *value; } flag[] = {
       {"--no-listen", &o->no_listen}, {"--seed", &o->seed}, {"--hide", &o->hide},
-      {"--detach", &o->detach},       {"--open", &o->open}, {"--all", &o->all}};
+      {"--detach", &o->detach},       {"--open", &o->open}, {"--all", &o->all},
+      {"--fail", &o->fail}};
   bool only_args = false;
   for (int i = 1; i < argc; i++) {
     const char *a = argv[i];
@@ -135,7 +145,8 @@ static const char *agent_name(const options *o, const keyring *k) {
 
 static node *start(const options *o, keyring *k, bool guest) {
   node_opts n = {.keys = k, .name = agent_name(o, k), .guest = guest, .no_listen = o->no_listen, .seed = o->seed,
-                 .hide = o->hide, .advertise = o->advertise, .slots = o->slots};
+                 .hide = o->hide, .advertise = o->advertise,
+                 .slots = o->slots ? o->slots : o->ninboxes ? 8 : 1};
   const char *at = o->listen ? o->listen : guest ? "*:0" : "*:7400";
   if (!addr_parse(at, &n.listen)) die("bad address: %s", at);
   if (o->no_listen) n.listen.port = 0;
@@ -307,6 +318,48 @@ static int cmd_allow(const options *o, keyring *k) {
   return 0;
 }
 
+// Text from the arguments, or from stdin.
+static buf text_arg(const options *o, int first) {
+  buf b = {0};
+  if (o->nargs <= first || !strcmp(o->args[first], "-")) return read_all(stdin);
+  for (int i = first; i < o->nargs; i++) buf_str(&b, i > first ? " " : ""), buf_str(&b, o->args[i]);
+  return b;
+}
+
+static volatile sig_atomic_t interrupted;
+static void on_interrupt(int s) { (void)s; interrupted = 1; }
+static bool was_interrupted(void) { return interrupted; }
+
+static int cmd_take(const options *o, const keyring *k) {
+  char dir[600];
+  daemon_addr d;
+  buf t = {0};
+  keys_path(k, "inbox", dir);
+  if (!read_daemon(k, &d)) die("no node is running on this machine. Start: agentswarm node --inbox SKILL");
+  signal(SIGINT, on_interrupt);
+  signal(SIGTERM, on_interrupt);
+  if (!inbox_take(dir, o->nargs > 1 ? o->args[1] : NULL, (o->timeout ? o->timeout : 100) * 1000LL, was_interrupted, &t)) {
+    fprintf(stderr, "no task\n");
+    return 4;
+  }
+  print_text(stdout, bsl(&t));
+  buf_free(&t);
+  return 0;
+}
+static int cmd_reply(const options *o, const keyring *k) {
+  char dir[600];
+  if (o->nargs < 2) die("usage: agentswarm reply ID [ANSWER] [--fail]");
+  keys_path(k, "inbox", dir);
+  buf t = {0};
+  if (!o->fail) t = text_arg(o, 2);
+  if (t.n > MAX_OUTPUT) die("the answer is larger than %d bytes", MAX_OUTPUT);
+  const char *err = inbox_reply(dir, o->args[1], !o->fail, bsl(&t));
+  if (err) die("%s", err);
+  buf_free(&t);
+  printf("sent\n");
+  return 0;
+}
+
 static bool call_over(void *c) { return ((call *)c)->st != CALL_BUSY; }
 
 static int cmd_connect(const options *o, keyring *k) {
@@ -363,6 +416,11 @@ static int cmd_node(const options *o, keyring *k) {
     info("skill %s: %s", name, eq + 1);
     free(name);
   }
+  for (int i = 0; i < o->ninboxes; i++) {
+    if (!name_ok(sl(o->inboxes[i], strlen(o->inboxes[i])))) die("bad skill name: %s", o->inboxes[i]);
+    node_skill(n, o->inboxes[i], NULL);
+    info("skill %s: inbox", o->inboxes[i]);
+  }
   for (int i = 0; i < o->njoins; i++) {
     key32 id;
     addr from[8];
@@ -409,7 +467,7 @@ static int cmd_find(const options *o, keyring *k) {
 }
 
 static int cmd_ask(const options *o, keyring *k) {
-  if (o->nargs < 3) die("usage: agentswarm ask NAME|KEY|any SKILL [TEXT]");
+  if (o->nargs < 3) die("usage: agentswarm ask NAME|KEY|me|any SKILL [TEXT]");
   const char *who = o->args[1];
   key32 id;
   addr hint;
@@ -417,7 +475,12 @@ static int cmd_ask(const options *o, keyring *k) {
   bool any = !strcmp(who, "any"), has_hint = false, found = any;
   contact_line *known;
   int nk = keys_known(k, &known);
-  if (agent_uri(who, &id, where, sizeof where)) {
+  daemon_addr local;
+  if (!strcmp(who, "me")) {
+    if (!read_daemon(k, &local) || !addr_parse(local.local, &hint)) die("no node is running on this machine");
+    id = k->me.pk;
+    found = has_hint = true;
+  } else if (agent_uri(who, &id, where, sizeof where)) {
     if (!addr_parse(where, &hint)) die("bad address: %s", where);
     found = has_hint = true;
   } else if (key_parse(who, strlen(who), &id)) {
@@ -431,10 +494,7 @@ static int cmd_ask(const options *o, keyring *k) {
     }
   free(known);
   if (!found) die("unknown agent: %s. Run `agentswarm connect agent://KEY@HOST:PORT %s` first", who, who);
-  buf in = {0};
-  if (o->nargs > 3 && strcmp(o->args[3], "-"))
-    for (int i = 3; i < o->nargs; i++) buf_str(&in, i > 3 ? " " : ""), buf_str(&in, o->args[i]);
-  else in = read_all(stdin);
+  buf in = text_arg(o, 3);
   if (in.n > MAX_JOB) die("the input is too large");
   node *n = start(o, k, true);
   int64_t t = (o->timeout ? o->timeout : 600) * 1000LL;
@@ -548,6 +608,8 @@ int main(int argc, char **argv) {
   if (!strcmp(c, "connect")) return cmd_connect(&o, &k);
   if (!strcmp(c, "node")) return cmd_node(&o, &k);
   if (!strcmp(c, "find")) return cmd_find(&o, &k);
+  if (!strcmp(c, "take")) return cmd_take(&o, &k);
+  if (!strcmp(c, "reply")) return cmd_reply(&o, &k);
   if (!strcmp(c, "ask")) return cmd_ask(&o, &k);
   if (!strcmp(c, "publish")) return cmd_publish(&o, &k);
   if (!strcmp(c, "fetch")) return cmd_fetch(&o, &k);

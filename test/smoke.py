@@ -17,7 +17,9 @@ DIR = tempfile.mkdtemp(prefix="swarm-smoke-")
 def run(home, *args, code=0):
     r = subprocess.run([*CMD, "--home", f"{DIR}/{home}", *args], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=90)
     print(f"$ {home}: {' '.join(args)[:100]}\n{r.stdout}{r.stderr}", flush=True)
-    assert r.returncode == code, f"exit {r.returncode}, expected {code}"
+    # On Windows, Cosmopolitan puts the exit code in the second byte.
+    got = r.returncode >> 8 if os.name == "nt" and r.returncode > 255 else r.returncode
+    assert got == code, f"exit {got}, expected {code}"
     return r.stdout + r.stderr
 
 

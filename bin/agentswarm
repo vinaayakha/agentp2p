@@ -1,0 +1,20 @@
+#!/bin/sh
+# Build agentswarm once from the source in this folder, then run it.
+# No download: the binary is always made from the code that you can read here.
+set -e
+root=$(cd "$(dirname "$0")/.." && pwd)
+cache=${XDG_CACHE_HOME:-$HOME/.cache}/agentswarm
+sum=$(cat "$root"/src/*.[ch] "$root"/vendor/*.[ch] | cksum | tr -d ' ')
+bin=$cache/agentswarm-$sum
+if [ ! -x "$bin" ]; then
+  for cc in ${CC:-clang cc gcc}; do command -v "$cc" >/dev/null 2>&1 && break; cc=; done
+  if [ -z "$cc" ]; then
+    echo "agentswarm: no C compiler. Install clang, or get agentswarm.com from the releases page." >&2
+    exit 1
+  fi
+  mkdir -p "$cache"
+  tmp=$bin.$$
+  "$cc" -O2 -w -std=c17 -D_GNU_SOURCE -D_DARWIN_C_SOURCE -I"$root/vendor" -o "$tmp" "$root"/src/*.c "$root"/vendor/*.c >&2
+  mv "$tmp" "$bin"
+fi
+exec "$bin" "$@"

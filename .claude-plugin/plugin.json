@@ -1,0 +1,6 @@
+{
+  "name": "agentswarm",
+  "version": "0.1.0",
+  "description": "Peer-to-peer work between Claude Code sessions, subagents and other agents, with SSH-style keys. No server, no MCP.",
+  "repository": "https://github.com/vinaayakha/agentp2p"
+}

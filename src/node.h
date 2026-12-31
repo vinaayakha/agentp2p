@@ -21,7 +21,7 @@ typedef struct node node;
 
 node *node_new(const node_opts *o);
 void node_free(node *n);
-void node_skill(node *n, const char *name, const char *command);
+void node_skill(node *n, const char *name, const char *command);   // command NULL: use the inbox
 void node_peer(node *n, const addr *a, const key32 *id);   // first contact; id may be NULL
 // Run until `until` returns true. False: time limit (ms, 0 = none) or a stop signal.
 bool node_run(node *n, bool (*until)(void *), void *ctx, int64_t limit);
