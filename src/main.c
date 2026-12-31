@@ -256,7 +256,8 @@ static piece_def *parse_job(char *text, job_def *d) {
       parse_section(trim(line), at, &p[n - 1], p, n - 1);
       p[n - 1].in = w = next ? next : line + strlen(line);
     } else if (n) {
-      if (line[0] == '\\' && line[1] == '[') line++;
+      size_t esc = strspn(line, "\\");                // "\\[" at the start of a line is the text "["
+      if (esc && line[esc] == '[') line++;
       size_t k = strlen(line);
       memmove(w, line, k);
       w += k;
