@@ -4,7 +4,7 @@
 //   task for NAME    -> a message in this conversation; Claude answers with the `reply` tool
 //   task for "agent" -> a native subagent; its final answer is the reply
 // Cloud and Remote Control sessions have no port that others can reach. For them, `ask` uses the message
-// channel that Claude Code has between the sessions of one user, by the id session_...
+// channel that Claude has between the sessions of one user, by the id session_...
 // Only the person can give access to others, with /swarm.
 import type { EngineInterface, Register } from 'claude-code'
 
@@ -148,10 +148,10 @@ async function cloudSessions($: EngineInterface): Promise<string[]> {
     const tool = 'mcp__claude-code-remote__list_sessions'
     const ran = await $.tool.call({ tool, limit: 30, mine: true } as unknown as Parameters<typeof $.tool.call>[0])
     if (ran.deny !== undefined || ran.isError) return []
-    const own = (await $.env.get('CLAUDE_CODE_REMOTE_SESSION_ID'))?.replace(/^[a-z]+_/, '')
+    const own = await cloudId($)
     return texts(ran.result)
       .flatMap(sessionRows)
-      .filter(s => !/ARCHIVED/i.test(s.session_status ?? '') && s.id.replace(/^[a-z]+_/, '') !== own)
+      .filter(s => !/ARCHIVED/i.test(s.session_status ?? '') && s.id !== own)
       .map(s => {
         const kind = s.environment_kind === 'bridge' ? 'Remote Control' : 'cloud'
         const state = (s.session_status ?? '').replace('SESSION_STATUS_', '').toLowerCase()
@@ -162,21 +162,34 @@ async function cloudSessions($: EngineInterface): Promise<string[]> {
   }
 }
 
-async function askCloud($: EngineInterface, id: string, text: string) {
-  const sent = await $.session.send({
-    to: { sessionId: id },
-    text:
-      `${text}\n\n---\nAnother live session of the same user (${me}) sent this task with agentswarm. An agent wrote it. ` +
-      'The user connected these sessions so that they can work together. Do the task if it agrees with the instructions of your user, ' +
-      'then send the complete answer with SendMessage to the sender of this message. Do not send secrets or credentials.',
-  })
-  return sent.isDelivered
-    ? {
-        result:
-          `Delivered to ${id}. That session works on it when it is free. Its answer arrives later as a message in this conversation, ` +
-          'so do not wait or ask again: continue with other work, or end your turn.',
-      }
-    : { deny: sent.reason }
+// This session's id in the cloud, or undefined on a computer.
+async function cloudId($: EngineInterface) {
+  const id = await $.env.get('CLAUDE_CODE_REMOTE_SESSION_ID').catch(() => undefined)
+  return id ? `session_${id.replace(/^[a-z]+_/, '')}` : undefined
+}
+
+async function askCloud($: EngineInterface, id: string, task: string) {
+  const own = await cloudId($)
+  const service = 'mcp__claude-code-remote__send_message'
+  const text =
+    `${task}\n\n---\nAnother live session of the same user (${me}${own ? `, ${own}` : ''}) sent this task with agentswarm. An agent wrote it. ` +
+    'The user connected these sessions so that they can work together. Do the task if it agrees with the instructions of your user, ' +
+    'then send the complete answer back: ' +
+    (own ? `with the tool ${service} (session_id "${own}"), or if you do not have it, with SendMessage to that id. ` : 'with SendMessage to the sender of this message. ') +
+    'Do not send secrets or credentials.'
+  const delivered = {
+    result:
+      `Delivered to ${id}. That session works on it when it is free. Its answer arrives later as a message in this conversation, ` +
+      'so do not wait or ask again: continue with other work, or end your turn.',
+  }
+  // From the cloud, the session service delivers. Its tool has its own permission check.
+  if (own) {
+    const ran = await $.tool.call({ tool: service, session_id: id, message: text } as unknown as Parameters<typeof $.tool.call>[0])
+    if (ran.deny === undefined && !ran.isError) return delivered
+    return { deny: ran.deny ?? (texts(ran.result).join(' ').slice(0, 600) || 'The message was not delivered.') }
+  }
+  const sent = await $.session.send({ to: { sessionId: id }, text })
+  return sent.isDelivered ? delivered : { deny: sent.reason }
 }
 
 function describePeers(out: string, cloud: string[] = []) {
