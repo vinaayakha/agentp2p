@@ -23,9 +23,7 @@ static void on_end(int s) { (void)s; ended = 1; }
 bool node_lock(const char *home, int *fd) {
   char p[700];
   snprintf(p, sizeof p, "%s/node.lock", home);
-  *fd = open(p, O_RDWR | O_CREAT, 0600);
-  if (*fd < 0) return false;
-  fcntl(*fd, F_SETFD, FD_CLOEXEC);
+  if ((*fd = open_lock(p)) < 0) return false;
   if (!flock(*fd, LOCK_EX | LOCK_NB)) return true;
   close(*fd);
   *fd = -1;
@@ -83,14 +81,11 @@ static void put_field(slice s) {
 }
 static void put_z(const char *z) { put_field(sl(z, strlen(z))); }
 
-static pid_t start_node(const session_opts *o, int lock) {
+static pid_t start_node(const session_opts *o) {
   char p[700];
   pid_t me = getpid(), pid;
   fflush(NULL);
-  if ((pid = fork())) {
-    close(lock);                                    // the child keeps the lock
-    return pid;
-  }
+  if ((pid = fork())) return pid;
   snprintf(p, sizeof p, "%s/node.log", o->home);
   int log = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0600), null = open("/dev/null", O_RDWR);
   dup2(null, 0);
@@ -145,7 +140,10 @@ int session_run(const session_opts *o) {
     int lock;
     if (!node && now >= next_node) {
       next_node = now + 1000;
-      if (node_lock(o->home, &lock)) node = start_node(o, lock);
+      if (node_lock(o->home, &lock)) {              // no node runs. The child takes the lock for itself
+        close(lock);
+        node = start_node(o);
+      }
     }
 
     int direct = 0, any = 0;

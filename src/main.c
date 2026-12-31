@@ -448,8 +448,11 @@ static bool parent_gone(void *ctx) { return *(pid_t *)ctx && getppid() != *(pid_
 
 static int cmd_node(const options *o, keyring *k) {
   int lock;
-  bool child = getenv("AGENTSWARM_PARENT") != NULL;                 // `session` already has the lock
-  if (!child && !node_lock(k->dir, &lock)) die("a node already runs for %s", k->dir);
+  bool child = getenv("AGENTSWARM_PARENT") != NULL;                 // started by `session`
+  if (!node_lock(k->dir, &lock)) {
+    if (child) return 0;                                            // another session was faster
+    die("a node already runs for %s", k->dir);
+  }
   unsetenv("AGENTSWARM_PARENT");
   char old[600];
   keys_path(k, "node.addr", old);
