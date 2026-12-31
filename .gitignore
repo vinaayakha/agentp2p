@@ -1,0 +1,6 @@
+/build/
+/agentswarm
+/agentswarm.com
+*.com.dbg
+*.aarch64.elf
+*.tar.gz
