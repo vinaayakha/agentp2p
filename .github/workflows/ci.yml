@@ -1,0 +1,103 @@
+name: ci
+
+on:
+  push:
+    branches: [main, 'ci/**']
+    tags: ['v*']
+    paths-ignore: ['**.md']         # GitHub does not apply this filter to tags
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  COSMOCC_VERSION: 5.1.0
+  COSMOCC_SHA256: 5b315854a1700760dbb9bd4b0278e924b55cbc368d233cce429c7e6d0ea2ca69
+
+jobs:
+  native:
+    name: native (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: make
+      - run: make test
+      - name: fuzz
+        if: runner.os == 'Linux'    # Apple clang has no libFuzzer
+        run: make fuzz
+
+  universal:
+    name: build agentswarm.com
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: get cosmocc
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o cosmocc.zip "https://github.com/jart/cosmopolitan/releases/download/$COSMOCC_VERSION/cosmocc-$COSMOCC_VERSION.zip"
+          echo "$COSMOCC_SHA256  cosmocc.zip" | sha256sum -c
+          unzip -q cosmocc.zip -d cosmocc
+      - run: make universal COSMOCC="$RUNNER_TEMP/cosmocc/bin/cosmocc"
+      - run: sha256sum agentswarm.com | tee agentswarm.com.sha256
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: agentswarm
+          path: |
+            agentswarm.com
+            agentswarm.com.sha256
+          if-no-files-found: error
+
+  smoke:
+    name: agentswarm.com on ${{ matrix.os }}
+    needs: universal
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: agentswarm
+      - name: smoke test
+        if: runner.os != 'Windows'
+        run: chmod +x agentswarm.com && python3 test/smoke.py sh ./agentswarm.com
+      - name: smoke test (Windows)
+        if: runner.os == 'Windows'
+        run: python test/smoke.py ./agentswarm.com
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [native, smoke]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write               # only this job can write, to make the release
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: agentswarm
+      - run: sha256sum -c agentswarm.com.sha256
+      - run: gh release create "$GITHUB_REF_NAME" agentswarm.com agentswarm.com.sha256 --verify-tag --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

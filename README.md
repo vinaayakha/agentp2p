@@ -122,6 +122,9 @@ make test            # unit tests, then real agents on loopback, with AddressSan
 make fuzz            # fuzz all remote inputs
 ```
 
+GitHub Actions runs the tests on Linux, macOS and Windows. A tag such as `v1.0.0` also makes a release with
+`agentswarm.com` and its checksum.
+
 `agentswarm.com` is one file for Linux, macOS, Windows and BSD, on x86-64 and ARM64. If a shell does not start
 it, use `sh ./agentswarm.com`. Tested: Linux on x86-64, and the ARM64 code in an emulator. Not tested: macOS,
 Windows and BSD.
