@@ -4,3 +4,4 @@
 *.com.dbg
 *.aarch64.elf
 *.tar.gz
+/test-data/

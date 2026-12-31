@@ -1,8 +1,9 @@
 """Network tests: start real agents on the loopback interface and use them from the command line.
 
 usage: network.py BINARY [TEST ...]     Tests run at the same time; each one has its own network.
+With TEST_LOG=DIR, each run adds its data to DIR/results.jsonl, and a failed test saves the logs of its agents there.
 """
-import concurrent.futures, os, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time, traceback
+import concurrent.futures, json, os, platform, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time, traceback
 
 BIN = os.path.abspath(sys.argv[1])      # for agentswarm.com use a wrapper script: sh agentswarm.com "$@"
 
@@ -187,6 +188,43 @@ def test_nat(n):
     assert "start piece x" in n.log("nat")
 
 
+def test_inbox(n):
+    """Live sessions take tasks. Each task goes to one session."""
+    assert "no node is running" in n.run("w", "take", code=1).stderr
+    n.start("w", "--inbox", "review", "--inbox", "plan")
+    n.pair("me", "w")
+
+    def session(skill, answers):
+        r = n.run("w", "take", skill, "--timeout", "20")
+        head, text = r.stdout.split("--- text ---\n")
+        task = re.search(r"task: (\w+)", head)[1]
+        answers.append((task, head, text.strip()))
+        time.sleep(0.3)
+        n.run("w", "reply", task, stdin=f"reviewed {text.strip()}")
+
+    got, out = [], {}
+    ts = [threading.Thread(target=session, args=("review", got)) for _ in range(5)]
+    ts += [threading.Thread(target=lambda i=i: out.update({i: n.run("me", "ask", "w", "review", f"file-{i}").stdout})) for i in range(4)]
+    ts += [threading.Thread(target=lambda: out.update(self=n.run("w", "ask", "me", "review", "own").stdout))]
+    [t.start() for t in ts], [t.join() for t in ts]
+    assert out == {**{i: f"reviewed file-{i}\n" for i in range(4)}, "self": "reviewed own\n"}, out
+    assert len({t for t, _, _ in got}) == 5 and sum("from: me\n" in h for _, h, _ in got) == 5     # the pair name, or this key
+    assert "closed" in n.run("w", "reply", got[0][0], "again", code=1).stderr
+    assert "not a task id" in n.run("w", "reply", "../../x", "y", code=1).stderr
+    assert n.run("w", "take", "plan", "--timeout", "1", code=4).stdout == ""
+    # A refused piece fails at this worker. The sender of a direct call gets an error.
+    t = threading.Thread(target=lambda: out.update(f=n.run("me", "ask", "w", "plan", "x", code=1).stderr))
+    t.start()
+    task = re.search(r"task: (\w+)", n.run("w", "take").stdout)[1]
+    n.run("w", "reply", task, "--fail")
+    t.join()
+    assert "exit status 1" in out["f"], out["f"]
+    # The sender leaves: the task closes, and no file stays open.
+    n.run("me", "ask", "w", "plan", "late", "--timeout", "1", code=1)
+    time.sleep(16)
+    assert n.run("w", "take", "--timeout", "1", code=4).stdout == "" and not os.listdir(n.home("w") + "/inbox")
+
+
 def test_find_any(n):
     """Find agents by skill. `any` uses only agents that the user knows."""
     n.start("hub")
@@ -301,6 +339,22 @@ def test_wire(n):
     assert n.run("me", "ask", n.uri("w"), "echo", "alive").stdout == "alive\n"
 
 
+def record(name, seconds, err):
+    d = os.environ.get("TEST_LOG")
+    if not d:
+        return
+    os.makedirs(d, exist_ok=True)
+    row = {"time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "commit": os.environ.get("GITHUB_SHA", "")[:12],
+           "run": os.environ.get("GITHUB_RUN_ID", ""), "system": f"{platform.system()}-{platform.machine()}",
+           "binary": os.path.basename(BIN), "test": name, "ok": not err, "seconds": seconds}
+    if err:
+        row["error"] = [x for x in err.splitlines() if "Error" in x][:3]
+        with open(f"{d}/{name}.fail.txt", "w") as f:
+            f.write(err)
+    with open(f"{d}/results.jsonl", "a") as f:
+        f.write(json.dumps(row) + "\n")
+
+
 def main():
     tests = {k[5:]: v for k, v in globals().items() if k.startswith("test_")}
     names = sys.argv[2:] or list(tests)
@@ -311,19 +365,22 @@ def main():
             tests[name](n)
             err = None
         except Exception:
-            logs = "".join(f"--- {a}\n{n.log(a)[-2500:]}\n" for a in n.nodes)
+            size = 100000 if os.environ.get("TEST_LOG") else 2500
+            logs = "".join(f"--- {a}\n{n.log(a)[-size:]}\n" for a in n.nodes)
             err = traceback.format_exc() + logs
         try:
             n.close()
         except Exception as e:
             err = (err or "") + f"\nclose: {e}"
-        print(f"{'FAIL' if err else 'ok  '} {name} ({time.time() - start:.1f} s)", flush=True)
+        seconds = round(time.time() - start, 1)
+        print(f"{'FAIL' if err else 'ok  '} {name} ({seconds} s)", flush=True)
+        record(name, seconds, err)
         return err
 
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
         errors = [(k, e) for k, e in zip(names, pool.map(one, names)) if e]
     for k, e in errors:
-        print(f"\n===== {k}\n{e}")
+        print(f"\n===== {k}\n{e[:6000]}")
     sys.exit(bool(errors))
 
 

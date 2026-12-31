@@ -1,5 +1,6 @@
 #include "node.h"
 #include "conn.h"
+#include "inbox.h"
 #include "proc.h"
 #include <arpa/inet.h>
 #include <errno.h>
@@ -36,9 +37,10 @@ typedef struct {
   int nasks;
   char refused[160];
   int64_t start, next_find, next_announce, next_offer;
+  int announced;
 } sw;
 
-typedef struct { char *name; char **argv; } skill;
+typedef struct { char *name; char **argv; } skill;      // argv NULL: the inbox
 typedef struct { key32 sid; int piece; int64_t settle; proc *p; } work;
 typedef struct { uint64_t conn; int64_t number; char *skill; key32 who; buf input; proc *p; } serve;
 typedef struct { addr a; key32 id; bool has_id; } boot;
@@ -67,6 +69,7 @@ struct node {
   addr selves[8];
   int nselves;
   int64_t next_announce, next_hunt, next_reload, last_tick, calls_made;
+  int announced;
 };
 
 static volatile sig_atomic_t stop;
@@ -79,10 +82,15 @@ static int nonblock(int fd) {
   fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
   return fd;
 }
+static int new_socket(const node *n, int type) {
+  int fd = socket(n->family, type, 0), off = 0;
+  // Windows needs this also for outgoing connections to IPv4 addresses.
+  if (fd >= 0 && n->family == AF_INET6) setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof off);
+  return fd;
+}
 static int open_socket(node *n, int type, addr *a) {
-  int fd = socket(n->family, type, 0), on = 1, off = 0;
+  int fd = new_socket(n, type), on = 1;
   if (fd < 0) return -1;
-  if (n->family == AF_INET6) setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof off);
   if (type == SOCK_STREAM) setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
   struct sockaddr_storage ss;
   socklen_t len = addr_to_sa(a, n->family, &ss);
@@ -143,7 +151,7 @@ uint16_t node_port(const node *n) { return n->port; }
 int node_contacts(const node *n) { return dht_size(n->d); }
 
 void node_skill(node *n, const char *name, const char *command) {
-  *PUSH(n->skills, n->nskills) = (skill){xstrdup(name), split_command(command)};
+  *PUSH(n->skills, n->nskills) = (skill){xstrdup(name), command ? split_command(command) : NULL};
 }
 static const skill *find_skill(const node *n, const char *name) {
   for (int i = 0; i < n->nskills; i++)
@@ -267,7 +275,7 @@ static conn *dial(node *n, const addr *a, const key32 *id) {
     if (same_key || same_addr) return c;
   }
   if (n->nc >= MAX_CONNS || is_own_address(n, a) || !addr_usable(a, NULL)) return NULL;
-  int fd = socket(n->family, SOCK_STREAM, 0), on = 1;
+  int fd = new_socket(n, SOCK_STREAM), on = 1;
   if (fd < 0) return NULL;
   nonblock(fd);
   setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on);
@@ -410,6 +418,12 @@ static void add_own(node *n, sw *x, buf *raw) {
     spread(n, x, it, NULL);
   }
   buf_free(raw);
+}
+
+// Announce often at first: a new agent knows few others, so its first entries can be at bad places.
+static int64_t announce_wait(int *count) {
+  static const int64_t early[] = {3000, 8000, 20000};
+  return *count < COUNT(early) ? early[(*count)++] : ANNOUNCE;
 }
 
 static bool may_run(const node *n, const sw *x, const char *name) {
@@ -791,7 +805,7 @@ static void tick_swarm(node *n, sw *x, int64_t now) {
     bool announce = s->have_job && n->port && now >= x->next_announce;
     if (dht) start_seek(n, SEEK_SWARM, &s->id, announce, &s->id, 0);
     if (dht && announce) {
-      x->next_announce = now + ANNOUNCE;
+      x->next_announce = now + announce_wait(&x->announced);
       const char *told[16];
       int nt = 0;
       for (int i = 0; i < s->npieces && open && nt < COUNT(told); i++) {
@@ -838,10 +852,14 @@ static bool can_do(void *ctx, const char *name) {
   run_ctx *r = ctx;
   return may_run(r->n, r->x, name);
 }
+static int hold(const void *ctx) { return inbox_hold(ctx); }
 static proc *run_skill(node *n, const char *name, const key32 *from, const char *piece_name, buf *in, int64_t limit) {
-  char hex[65];
+  char hex[65], dir[600];
   key_hex(from, hex);
-  return proc_start(find_skill(n, name)->argv, in, &(proc_env){name, hex, piece_name}, limit);
+  keys_path(n->k, "inbox", dir);
+  char **argv = find_skill(n, name)->argv;
+  inbox b = {dir, name, keys_name(n->k, from)};
+  return proc_start(argv, argv ? NULL : hold, &b, in, &(proc_env){name, hex, piece_name}, limit);
 }
 static slice trimmed(const buf *b) {                // no final newlines, like $(command)
   slice s = bsl(b);
@@ -964,7 +982,7 @@ static void tick(node *n) {
   }
   dht_tick(n->d);
   if (now >= n->next_announce && dht_size(n->d) && n->port) {
-    n->next_announce = now + ANNOUNCE;
+    n->next_announce = now + announce_wait(&n->announced);
     if (!n->o.guest) start_seek(n, SEEK_NOTHING, &n->k->me.pk, true, NULL, 0);
     for (int i = 0; i < n->nskills && !n->o.hide; i++) {
       key32 t = topic_key("skill", n->skills[i].name);
@@ -1117,7 +1135,7 @@ void node_free(node *n) {
     free(k);
   }
   for (int i = 0; i < n->nskills; i++) {
-    for (char **a = n->skills[i].argv; *a; a++) free(*a);
+    for (char **a = n->skills[i].argv; a && *a; a++) free(*a);
     free(n->skills[i].argv);
     free(n->skills[i].name);
   }

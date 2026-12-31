@@ -29,7 +29,7 @@ char **split_command(const char *cmd) {
   return v;
 }
 
-proc *proc_start(char **argv, buf *input, const proc_env *env, int64_t timeout_ms) {
+proc *proc_start(char **argv, proc_fn fn, const void *ctx, buf *input, const proc_env *env, int64_t timeout_ms) {
   proc *p = xmalloc(sizeof *p);
   p->id = ++ids;
   p->in = p->out = -1;
@@ -56,6 +56,11 @@ proc *proc_start(char **argv, buf *input, const proc_env *env, int64_t timeout_m
     signal(SIGPIPE, SIG_DFL);
     signal(SIGINT, SIG_DFL);
     signal(SIGTERM, SIG_DFL);
+    if (fn) {
+      for (int i = 3; i < 1024; i++) close(i);      // no exec: close the sockets of the node here
+      int code = fn(ctx);
+      _exit(fflush(stdout) ? 1 : code);
+    }
     setenv("AGENTSWARM_SKILL", env->skill, 1);
     setenv("AGENTSWARM_FROM", env->from, 1);
     setenv("AGENTSWARM_PIECE", env->piece, 1);

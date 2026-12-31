@@ -1,0 +1,11 @@
+{
+  "name": "agentp2p",
+  "owner": { "name": "vinaayakha" },
+  "plugins": [
+    {
+      "name": "agentswarm",
+      "source": "./",
+      "description": "Peer-to-peer work between Claude Code sessions, subagents and other agents, with SSH-style keys."
+    }
+  ]
+}

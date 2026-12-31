@@ -127,12 +127,13 @@ static bool contact_known(const dht *d, const key32 *id) {
     if (b[i].seen && key_eq(&b[i].p.id, id)) return true;
   return false;
 }
-static int closest(const dht *d, const key32 *t, peer out[K]) {
+// max_fails 0: only contacts without errors, for answers to other nodes.
+static int closest(const dht *d, const key32 *t, int max_fails, peer out[K]) {
   int n = 0;
   for (int b = 0; b < 256; b++)
     for (int i = 0; i < K; i++) {
       const contact *c = &d->table[b][i];
-      if (!c->seen) continue;
+      if (!c->seen || c->fails > max_fails) continue;
       int at = n;
       while (at > 0 && closer(t, &c->p.id, &out[at - 1].id)) at--;
       if (at >= K) continue;
@@ -231,7 +232,7 @@ static void on_query(dht *d, const addr *from, const key32 *who, slice b, slice 
   put_kz(&r, "m", "re");
   if (sl_eq(m, "get") && has_key) {
     peer near[K], hit[STORE_PER_KEY];
-    int nn = closest(d, &key, near), nh = 0;
+    int nn = closest(d, &key, 0, near), nh = 0;
     list.n = 0;
     for (int i = 0; i < nn; i++)
       if (addr_usable(&near[i].a, from)) put_peer(&list, &near[i]);
@@ -366,7 +367,7 @@ void dht_lookup(dht *d, const key32 *key, bool announce, dht_done_fn done, void 
   l->done = done;
   l->ctx = ctx;
   peer near[K];
-  int n = closest(d, key, near);
+  int n = closest(d, key, 2, near);
   for (int i = 0; i < n; i++) add_cand(d, l, &near[i]);
   *PUSH(d->ls, d->nls) = l;
   step(d, l);

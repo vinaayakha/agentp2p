@@ -34,9 +34,28 @@ jobs:
           persist-credentials: false
       - run: make
       - run: make test
+        env:
+          TEST_LOG: test-data
+      - name: the plugin builds and starts
+        run: ./bin/agentswarm --help
       - name: fuzz
         if: runner.os == 'Linux'    # Apple clang has no libFuzzer
         run: make fuzz
+      - name: summary
+        if: always()
+        run: |
+          python3 - test-data/results.jsonl <<'END' >> "$GITHUB_STEP_SUMMARY"
+          import json, os, sys
+          print("| test | result | seconds |\n|---|---|---|")
+          for x in map(json.loads, open(sys.argv[1]) if os.path.exists(sys.argv[1]) else []):
+              print(f"| {x['test']} | {'ok' if x['ok'] else 'FAIL'} | {x['seconds']} |")
+          END
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: test-data-${{ matrix.os }}
+          path: test-data
+          retention-days: 90
 
   universal:
     name: build agentswarm.com
