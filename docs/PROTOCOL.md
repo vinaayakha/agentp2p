@@ -18,6 +18,7 @@ sealed    = { k: public key, p: message, s: signature }
 | `agentswarm/1 dht` | UDP packets |
 | `agentswarm/1 job` | jobs |
 | `agentswarm/1 item` | claims and results |
+| `agentswarm/1 team` | member lists |
 
 ## 2. Connection string
 
@@ -39,7 +40,7 @@ dialer                                        listener
 - `h = BLAKE2b-512("ASWARM/1" || eD || eL)`
 - `keys = BLAKE2b-512(key = X25519(eD, eL), h)`: bytes 0-31 are for dialer to listener, bytes 32-63 for the
   other direction.
-- identity = `{ k: key, n: name, p: listening port or 0, r: 8 random bytes for each process, s: signature }`
+- identity = `{ g: 1 for a short command, k: key, n: name, p: listening port or 0, r: 8 random bytes for each process, s: signature }`
 - The listener signs `h`. The dialer signs `h || listener key`, so the proof is valid for this listener only.
 - The dialer stops if the listener's key is not the expected key. It has not yet shown its own identity.
 
@@ -48,7 +49,8 @@ after each frame (Monocypher `crypto_aead`). The length is authenticated. The ma
 
 ## 4. Access
 
-After the handshake each side sends `auth`. A valid key alone gives no access:
+After the handshake each side sends `auth`. A valid key alone gives no access. A member of a common team (section 8) has the
+same access as a key in `authorized_agents`:
 
 | Request | Rule |
 |---|---|
@@ -71,6 +73,9 @@ After the handshake each side sends `auth`. A valid key alone gives no access:
 | `have` / `want` | `s`, `ids` | Items that I hold / that you must send. |
 | `item` | `s`, `d` | One job, claim or result. |
 | `pex` | `s`, `peers` | Other members (peer exchange). |
+| `enter` | `n`, `name`, `x` invitation | Add me to the team. The answer contains the member list. |
+| `team` | `d` list | The newest member list, from the team owner. |
+| `link` / `data` / `unlink` | `id`, `to` / `d` / `why` | A connection through a relay. |
 | `ping` / `pong` | | Keep the connection open. |
 
 An agent ignores an unknown type.
@@ -121,7 +126,28 @@ reply = { ip, m: "re", nodes, peers, tok, tx }
 | `BLAKE2b-256("agentswarm/1 topic need:" name)` | holders of a job that needs the skill |
 | swarm id | holders of the job |
 
-## 8. Differences from BitTorrent
+## 8. Teams and relay
+
+```
+team = { hub: "host:port", members: [{ k: key, n: name }], name, seq }     sealed by the owner
+team://<owner key>@<host>:<port>/<32 hex: invitation>
+```
+
+- The owner stores only the hash of an invitation. It works for one key, for 24 hours.
+- A member accepts a new list only from the owner, only for a team that it joined, and only with a higher `seq`.
+- Each member keeps a connection to the owner's node, the hub. To reach a member without an address, an agent sends `link` with
+  the key of that member to the hub. The hub sends `link` to the member, then moves `data` in both directions.
+- Inside the link, the two agents do the full handshake of section 3. Thus the hub sees only encrypted bytes, and it cannot
+  act as one of the members.
+- A link number is positive when the dialer of the connection made it, and negative when the listener made it.
+
+## 9. Sessions on one computer
+
+All sessions with one home folder share one node and one key. `agentswarm session NAME` makes a session visible as a skill with its
+name, and as the skill `agent`, which every session has. The first session runs the node. When it ends, another session starts
+the node again (a file lock decides). The events are lines of text: see `src/session.h`.
+
+## 10. Differences from BitTorrent
 
 - The content does not exist at the start. Thus a hash cannot prove that a result is correct. Trust comes from the
   member list, a quorum, or a review piece.

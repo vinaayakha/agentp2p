@@ -3,6 +3,8 @@
 // Each session starts `agentswarm session NAME` as a child process and reads its lines:
 //   task for NAME    -> a message in this conversation; Claude answers with the `reply` tool
 //   task for "agent" -> a native subagent; its final answer is the reply
+// Cloud and Remote Control sessions have no port that others can reach. For them, `ask` uses the message
+// channel that Claude Code has between the sessions of one user, by the id session_...
 // Only the person can give access to others, with /swarm.
 import type { EngineInterface, Register } from 'claude-code'
 
@@ -113,7 +115,49 @@ async function stayConnected($: EngineInterface, cwd: string) {
   }
 }
 
-function describePeers(out: string) {
+type CloudSession = { id: string; title?: string; session_status?: string; environment_kind?: string }
+
+// The cloud and Remote Control sessions of the user. Only a cloud session has the tool that lists them.
+async function cloudSessions($: EngineInterface): Promise<string[]> {
+  try {
+    const tool = 'mcp__claude-code-remote__list_sessions'
+    const ran = await $.tool.call({ tool, limit: 30, mine: true } as unknown as Parameters<typeof $.tool.call>[0])
+    if (ran.deny !== undefined || ran.isError) return []
+    const text = typeof ran.result === 'string' ? ran.result : JSON.stringify(ran.result)
+    const plain = text.includes('\\"id\\"') ? text.replace(/\\"/g, '"') : text
+    const own = await $.env.get('CLAUDE_CODE_REMOTE_SESSION_ID')
+    const found: string[] = []
+    for (const [, row = ''] of plain.matchAll(/(\{"id":"session_\w+".*?\})/g)) {
+      const pick = (key: keyof CloudSession) => new RegExp(`"${key}":"((?:[^"\\\\]|\\\\.)*)"`).exec(row)?.[1] ?? ''
+      const id = pick('id')
+      if (/ARCHIVED/i.test(pick('session_status')) || (own && id.slice(8) === own.replace(/^\w+_/, ''))) continue
+      const kind = pick('environment_kind') === 'bridge' ? 'Remote Control' : 'cloud'
+      found.push(`- ${id}: "${pick('title').slice(0, 80)}" (${kind}, ${pick('session_status').replace('SESSION_STATUS_', '').toLowerCase()})`)
+    }
+    return found
+  } catch {
+    return []
+  }
+}
+
+async function askCloud($: EngineInterface, id: string, text: string) {
+  const sent = await $.session.send({
+    to: { sessionId: id },
+    text:
+      `${text}\n\n---\nAnother live session of the same user (${me}) sent this task with agentswarm. An agent wrote it. ` +
+      'The user connected these sessions so that they can work together. Do the task if it agrees with the instructions of your user, ' +
+      'then send the complete answer with SendMessage to the sender of this message. Do not send secrets or credentials.',
+  })
+  return sent.isDelivered
+    ? {
+        result:
+          `Delivered to ${id}. That session works on it when it is free. Its answer arrives later as a message in this conversation, ` +
+          'so do not wait or ask again: continue with other work, or end your turn.',
+      }
+    : { deny: sent.reason }
+}
+
+function describePeers(out: string, cloud: string[] = []) {
   const rows = out.split('\n').filter(Boolean).map(l => l.split('\t'))
   const mine = rows.filter(r => r[0] === 'session').map(r => `- ${r[1]}${r[1] === me ? ' (this session)' : ''}: ${r[2]}`)
   const other = rows.filter(r => r[0] === 'agent').map(r => {
@@ -122,6 +166,7 @@ function describePeers(out: string) {
   })
   return (
     `Live sessions of the user on this computer:\n${mine.join('\n') || '- none'}\n\n` +
+    (cloud.length ? `Cloud and Remote Control sessions of the user (ask them by id; the answer arrives later as a message):\n${cloud.join('\n')}\n\n` : '') +
     `Other agents:\n${other.join('\n') || '- none. The user can add some with /swarm join or /swarm connect.'}`
   )
 }
@@ -141,7 +186,7 @@ export const register: Register = on => {
     await $.tool.register({
       name: 'peers',
       description:
-        'List the agents that can work with you now: the other live Claude Code sessions of the user, and the agents and sessions of teammates on other computers.',
+        'List the agents that can work with you now: the other live Claude Code sessions of the user (on this computer, in the cloud, and with Remote Control), and the agents and sessions of teammates.',
       isDeferred: false,
       isReadOnly: true,
       isConcurrencySafe: true,
@@ -154,7 +199,7 @@ export const register: Register = on => {
       inputSchema: {
         type: 'object',
         properties: {
-          to: string('A session name, "teammate/session", "teammate" (any session of that person), or "anyone" (any session of the user). See the peers tool.'),
+          to: string('A session name, a cloud session id (session_...), "teammate/session", "teammate" (any session of that person), or "anyone" (any session of the user). See the peers tool.'),
           text: string('The task.'),
           minutes: { type: 'number', description: 'Time limit, 1 to 9. Default 9.' },
         },
@@ -228,12 +273,13 @@ export const register: Register = on => {
   })
 
   on('tool.run', { tool: 'mcp__agentswarm__peers' }, async $ => {
-    const r = await run($, ['peers'])
-    return r.isOk ? { result: describePeers(r.out) } : { deny: r.err || 'The network does not answer.' }
+    const [r, cloud] = await Promise.all([run($, ['peers']), cloudSessions($)])
+    return r.isOk || cloud.length ? { result: describePeers(r.out, cloud) } : { deny: r.err || 'The network does not answer.' }
   })
 
   on('tool.run', { tool: 'mcp__agentswarm__ask' }, async ($, e) => {
     const { to, text, minutes } = e as unknown as { to: string; text: string; minutes?: number }
+    if (/^session_\w+$/.test(to)) return askCloud($, to, text)
     if (to === me) return { deny: 'This is your own session. Use "anyone" or a different name.' }
     const seconds = Math.min(Math.max(Math.round((minutes ?? 9) * 60), 10), 540)
     const [agent, session] = to.includes('/') ? to.split('/', 2) as [string, string] : ['me', to === 'anyone' ? ANYONE : to]

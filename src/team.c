@@ -138,7 +138,7 @@ void team_update(const char *home, const ident *me, const char *name, const char
     const teammate *was = team_find(&t, key);
     snprintf(label, sizeof label, "%s", member);
     for (int i = 2, k = 0; k < t.n; k++)            // names are unique in a team
-      if (!strcmp(t.m[k].name, label) && !key_eq(&t.m[k].key, key)) snprintf(label, sizeof label, "%.28s-%d", member, i++), k = -1;
+      if (!strcmp(t.m[k].name, label) && !key_eq(&t.m[k].key, key)) snprintf(label, sizeof label, "%.20s-%d", member, i++), k = -1;
     if (was) snprintf(t.m[was - t.m].name, sizeof label, "%s", label);
     else *PUSH(t.m, t.n) = (teammate){.key = *key}, snprintf(t.m[t.n - 1].name, sizeof label, "%s", label);
   }

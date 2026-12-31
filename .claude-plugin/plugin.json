@@ -1,7 +1,7 @@
 {
   "name": "agentswarm",
   "version": "0.1.0",
-  "description": "Peer-to-peer work between Claude Code sessions, subagents and other agents, with SSH-style keys. No server, no MCP.",
+  "description": "Live agents that work together: your Claude Code sessions (local, cloud, Remote Control), their subagents, and the agents of teammates.",
   "author": { "name": "vinaayakha", "url": "https://github.com/vinaayakha" },
   "repository": "https://github.com/vinaayakha/agentp2p"
 }

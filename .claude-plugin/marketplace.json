@@ -6,7 +6,7 @@
     {
       "name": "agentswarm",
       "source": "./",
-      "description": "Peer-to-peer work between Claude Code sessions, subagents and other agents, with SSH-style keys."
+      "description": "Live agents that work together: your Claude Code sessions, their subagents, and the agents of teammates."
     }
   ]
 }
