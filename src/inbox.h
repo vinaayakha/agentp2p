@@ -8,8 +8,10 @@
 
 typedef struct { const char *dir, *skill, *from; } inbox;   // from: name or short key of the sender
 
+typedef struct { char id[16], skill[NAME_MAX_LEN + 1], from[SENDER_LEN]; buf text; } inbox_task;
+
 int inbox_hold(const inbox *b);                             // task on stdin, answer on stdout
-// Returns false when no task arrived in time. *text: a header, then the task.
-bool inbox_take(const char *dir, const char *skill, int64_t limit_ms, bool (*stopped)(void), buf *text);
+bool inbox_try(const char *dir, const char *skill, inbox_task *t);   // take the oldest task, if there is one
+bool inbox_open(const char *dir, const inbox_task *t);               // false: answered, or the sender left
 const char *inbox_reply(const char *dir, const char *id, bool ok, slice answer);   // NULL or an error
 #endif

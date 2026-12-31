@@ -5,6 +5,7 @@
 //   pending_agents      agents that asked for access and were refused
 #ifndef KEYS_H
 #define KEYS_H
+#include "team.h"
 #include "util.h"
 
 typedef struct {
@@ -20,11 +21,14 @@ typedef struct {
   ident me;
   grant *grants;
   int ngrants;
+  team *teams;
+  int nteams;
 } keyring;
 
 void keys_open(keyring *k, const char *dir);        // creates the directory and the key when absent
 void keys_reload(keyring *k);                       // read authorized_agents again
 bool keys_allowed(const keyring *k, const key32 *who, const char *skill);  // skill NULL: any skill
+const teammate *keys_teammate(const keyring *k, const key32 *who, const team **in);   // NULL: no common team
 const char *keys_name(const keyring *k, const key32 *who);
 void keys_allow(keyring *k, const key32 *who, bool any, const char *name, const char *skills);
 int keys_revoke(keyring *k, const char *key_or_name);

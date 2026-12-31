@@ -1,6 +1,7 @@
 #include "inbox.h"
 #include "keys.h"
 #include "node.h"
+#include "session.h"
 #include <errno.h>
 #include <signal.h>
 #include <stdio.h>
@@ -20,6 +21,11 @@ static const char USAGE[] =
 "  agentswarm revoke KEY|NAME                 remove that permission\n"
 "  agentswarm list                            show authorized, known and pending agents\n"
 "\n"
+"Teams (all agents of a team can work together, also behind NAT)\n"
+"  agentswarm team invite [TEAM]              make a link for one person. This node is then the relay\n"
+"  agentswarm team join team://... [--name ME] enter the team\n"
+"  agentswarm team list | leave TEAM | remove TEAM NAME\n"
+"\n"
 "Run an agent\n"
 "  agentswarm node --skill NAME='COMMAND' ... the command reads the task on stdin and writes\n"
 "                                             the answer on stdout\n"
@@ -35,12 +41,17 @@ static const char USAGE[] =
 "  agentswarm reply ID [ANSWER]               send the answer (ANSWER or stdin)\n"
 "     --fail             refuse the task. For a job, another worker can take it\n"
 "\n"
+"  agentswarm session NAME                    connect a live agent host: tasks arrive as lines on stdout\n"
+"     --about TEXT       what other sessions see (see src/session.h)\n"
+"\n"
 "Use other agents (the name `me` is the node on this machine)\n"
+"  agentswarm peers                           list live sessions and known agents\n"
 "  agentswarm find SKILL                      list online agents that announce a skill\n"
 "  agentswarm ask NAME|me|any SKILL [TEXT]    send one task, print the answer (TEXT or stdin)\n"
 "  agentswarm publish JOBFILE                 share a job, wait, print the result\n"
 "     --detach           stop when an agent has the job; print the link\n"
-"     --to A,B           only these known agents      --open  all agents can read and work\n"
+"     --to A,B           only these agents    --team  known agents and all teammates\n"
+"     --open             all agents can read the job and work on it\n"
 "  agentswarm fetch LINK                      get the results of a job\n"
 "     --out DIR          write each result to a file  --all   print all pieces\n"
 "\n"
@@ -48,17 +59,17 @@ static const char USAGE[] =
 "              --timeout SECONDS, -v (debug), -q (quiet)\n";
 
 typedef struct {
-  const char *home, *name, *skills, *advertise, *out, *to, *listen;
+  const char *home, *name, *skills, *advertise, *out, *to, *listen, *about;
   const char **peers, **skill, **inboxes, **joins, **args;
   int npeers, nskill, ninboxes, njoins, nargs;
   int slots, timeout;
-  bool no_listen, seed, hide, detach, open, all, fail;
+  bool no_listen, seed, hide, detach, open, all, fail, team;
 } options;
 
 static void parse_args(options *o, int argc, char **argv) {
   const struct { const char *name; const char **value; } text[] = {
       {"--home", &o->home}, {"--name", &o->name}, {"--skills", &o->skills}, {"--advertise", &o->advertise},
-      {"--out", &o->out},   {"--to", &o->to},     {"--listen", &o->listen}};
+      {"--about", &o->about}, {"--out", &o->out},   {"--to", &o->to},     {"--listen", &o->listen}};
   const struct { const char *name; const char ***list; int *n; } many[] = {
       {"--peer", &o->peers, &o->npeers}, {"--skill", &o->skill, &o->nskill}, {"--join", &o->joins, &o->njoins},
       {"--inbox", &o->inboxes, &o->ninboxes}};
@@ -66,7 +77,7 @@ static void parse_args(options *o, int argc, char **argv) {
   const struct { const char *name; bool *value; } flag[] = {
       {"--no-listen", &o->no_listen}, {"--seed", &o->seed}, {"--hide", &o->hide},
       {"--detach", &o->detach},       {"--open", &o->open}, {"--all", &o->all},
-      {"--fail", &o->fail}};
+      {"--fail", &o->fail}, {"--team", &o->team}};
   bool only_args = false;
   for (int i = 1; i < argc; i++) {
     const char *a = argv[i];
@@ -328,22 +339,26 @@ static buf text_arg(const options *o, int first) {
 
 static volatile sig_atomic_t interrupted;
 static void on_interrupt(int s) { (void)s; interrupted = 1; }
-static bool was_interrupted(void) { return interrupted; }
 
 static int cmd_take(const options *o, const keyring *k) {
   char dir[600];
   daemon_addr d;
-  buf t = {0};
+  inbox_task t;
   keys_path(k, "inbox", dir);
   if (!read_daemon(k, &d)) die("no node is running on this machine. Start: agentswarm node --inbox SKILL");
   signal(SIGINT, on_interrupt);
   signal(SIGTERM, on_interrupt);
-  if (!inbox_take(dir, o->nargs > 1 ? o->args[1] : NULL, (o->timeout ? o->timeout : 100) * 1000LL, was_interrupted, &t)) {
-    fprintf(stderr, "no task\n");
-    return 4;
+  int64_t end = mono_ms() + (o->timeout ? o->timeout : 100) * 1000LL;
+  while (!inbox_try(dir, o->nargs > 1 ? o->args[1] : NULL, &t)) {
+    if (interrupted || mono_ms() > end) {
+      fprintf(stderr, "no task\n");
+      return 4;
+    }
+    usleep(150000);
   }
-  print_text(stdout, bsl(&t));
-  buf_free(&t);
+  printf("task: %s\nskill: %s\nfrom: %s\n--- text ---\n", t.id, t.skill, t.from);
+  print_text(stdout, bsl(&t.text));
+  buf_free(&t.text);
   return 0;
 }
 static int cmd_reply(const options *o, const keyring *k) {
@@ -406,6 +421,11 @@ static void save_daemon(node *n, const keyring *k, const options *o, char *last,
 }
 
 static int cmd_node(const options *o, keyring *k) {
+  int lock;
+  bool child = getenv("AGENTSWARM_PARENT") != NULL;                 // `session` already has the lock
+  if (!child && !node_lock(k->dir, &lock)) die("a node already runs for %s", k->dir);
+  unsetenv("AGENTSWARM_PARENT");
+  pid_t parent = getppid();
   node *n = start(o, k, false);
   for (int i = 0; i < o->nskill; i++) {
     const char *eq = strchr(o->skill[i], '=');
@@ -430,14 +450,126 @@ static int cmd_node(const options *o, keyring *k) {
   }
   char last[200] = "";
   if (o->no_listen) info("outgoing connections only");
-  while (!node_stopped(n)) {
+  while (!node_stopped(n) && (!child || getppid() == parent)) {      // end with the session
     if (!o->no_listen) save_daemon(n, k, o, last, sizeof last);
-    node_run(n, NULL, NULL, 2000);
+    node_run(n, NULL, NULL, 1000);
   }
   char p[600];
   keys_path(k, "node.addr", p);
   if (!o->no_listen) unlink(p);
   info("stopped");
+  node_free(n);
+  return 0;
+}
+
+typedef struct { const options *o; keyring *k; } node_ctx;
+static int node_child(void *ctx) { return cmd_node(((node_ctx *)ctx)->o, ((node_ctx *)ctx)->k); }
+
+static int cmd_session(const options *o, keyring *k) {
+  if (o->nargs < 2 || !name_ok(sl(o->args[1], strlen(o->args[1])))) die("usage: agentswarm session NAME [--about TEXT]");
+  static options node;
+  node = *o;
+  node.name = NULL;
+  node.slots = 64;                                                  // each session has its own limit
+  return session_run(&(session_opts){.home = k->dir, .name = o->args[1], .about = o->about,
+                                     .slots = o->slots ? o->slots : 3, .node_main = node_child, .ctx = &(node_ctx){&node, k}});
+}
+
+static int cmd_team(const options *o, keyring *k) {
+  const char *what = o->nargs > 1 ? o->args[1] : "list", *arg = o->nargs > 2 ? o->args[2] : NULL;
+  if (!strcmp(what, "list")) {
+    for (int i = 0; i < k->nteams; i++) {
+      const team *t = &k->teams[i];
+      printf("team\t%s\t%s\t%s\n", t->name, key_eq(&t->owner, &k->me.pk) ? "owner" : "member", t->hub);
+      for (int m = 0; m < t->n; m++) printf("member\t%s\t%s%s\n", t->name, t->m[m].name, key_eq(&t->m[m].key, &k->me.pk) ? "\tme" : "");
+    }
+    return 0;
+  }
+  if (!strcmp(what, "invite")) {
+    const char *name = arg ? arg : "team";
+    daemon_addr d;
+    addr a;
+    char secret[33], hex[65];
+    if (!name_ok(sl(name, strlen(name)))) die("bad team name: %s", name);
+    if (!read_daemon(k, &d) || !addr_parse(d.public, &a)) die("no node is running. Start one first: other agents enter through it");
+    if (o->advertise) snprintf(d.public, sizeof d.public, strchr(o->advertise, ':') ? "[%s]:%u" : "%s:%u", o->advertise, a.port);
+    team_update(k->dir, &k->me, name, d.public, NULL, NULL, false);
+    invite_add(k->dir, name, secret);
+    key_hex(&k->me.pk, hex);
+    printf("team://%s@%s/%s\n", hex, d.public, secret);
+    if (addr_is_loopback(&a) && !o->advertise)
+      fprintf(stderr, "note: this node is reachable only from this computer. For other computers, start the node with --listen '*:7400'\n");
+    return 0;
+  }
+  if (!strcmp(what, "join")) {
+    char where[200];
+    key32 owner;
+    addr a;
+    const char *slash = arg ? strrchr(arg, '/') : NULL;
+    if (!slash || strncmp(arg, "team://", 7) || strlen(arg) < 73 || !key_parse(arg + 7, 64, &owner) || arg[71] != '@' || slash < arg + 72 ||
+        snprintf(where, sizeof where, "%.*s", (int)(slash - arg - 72), arg + 72) >= (int)sizeof where || !addr_parse(where, &a))
+      die("usage: agentswarm team join team://KEY@HOST:PORT/SECRET [--name ME]");
+    node *n = start(o, k, true);
+    call *c = node_enter(n, &owner, &a, slash + 1, 15000);
+    node_run(n, call_over, c, 16000);
+    int r = c->st == CALL_OK && team_save(k->dir, &k->me.pk, bsl(&c->output)) ? 0 : 1;
+    if (r) fprintf(stderr, "agentswarm: %s\n", c->err[0] ? c->err : "the member list is not valid");
+    else keys_reload(k), printf("joined. All members of this team can now send tasks to this agent, and this agent to them.\n");
+    node_free(n);
+    return r;
+  }
+  bool leave = !strcmp(what, "leave"), remove = !strcmp(what, "remove");
+  if (!arg || (!leave && !remove) || (remove && o->nargs < 4)) die("usage: agentswarm team invite|join|list|leave|remove (see --help)");
+  for (int i = 0; i < k->nteams; i++) {
+    const team *t = &k->teams[i];
+    if (strcmp(t->name, arg)) continue;
+    if (leave) { team_delete(k->dir, t); printf("left the team %s\n", arg); return 0; }
+    if (!key_eq(&t->owner, &k->me.pk)) die("only the owner of the team can remove a member");
+    for (int m = 0; m < t->n; m++)
+      if (!strcmp(t->m[m].name, o->args[3]) && !key_eq(&t->m[m].key, &k->me.pk)) {
+        key32 key = t->m[m].key;
+        team_update(k->dir, &k->me, arg, NULL, &key, NULL, true);
+        printf("removed %s\n", o->args[3]);
+        return 0;
+      }
+    die("no member has the name %s", o->args[3]);
+  }
+  die("no team has the name %s", arg);
+}
+
+typedef struct { call **c; int n; } calls;
+static bool calls_over(void *ctx) {
+  calls *c = ctx;
+  for (int i = 0; i < c->n; i++) if (c->c[i]->st == CALL_BUSY) return false;
+  return true;
+}
+static int cmd_peers(const options *o, keyring *k) {
+  sessions_print(k->dir);
+  contact_line *known;
+  calls c = {.n = keys_known(k, &known)};
+  for (int i = 0; i < k->nteams; i++)
+    for (int m = 0; m < k->teams[i].n; m++) {
+      const teammate *t = &k->teams[i].m[m];
+      bool dup = key_eq(&t->key, &k->me.pk);
+      for (int j = 0; j < c.n && !dup; j++) dup = key_eq(&known[j].key, &t->key);
+      if (dup) continue;
+      contact_line *l = PUSH(known, c.n);
+      *l = (contact_line){.key = t->key};
+      snprintf(l->name, sizeof l->name, "%s", t->name);
+    }
+  if (!c.n) return free(known), 0;
+  node *n = start(o, k, true);
+  int64_t t = (o->timeout ? o->timeout : 4) * 1000LL;
+  c.c = xmalloc((size_t)c.n * sizeof *c.c);
+  for (int i = 0; i < c.n; i++) c.c[i] = node_call(n, &known[i].key, known[i].a.port ? &known[i].a : NULL, NULL, (slice){0}, t);
+  node_run(n, calls_over, &c, t + 500);
+  for (int i = 0; i < c.n; i++) {
+    call *x = c.c[i];
+    printf("agent\t%s\t%s\t%s\n", known[i].name, x->st != CALL_OK ? "offline" : x->allowed ? "online" : "no-access",
+           x->st == CALL_OK ? x->skills : "");
+  }
+  free(c.c);
+  free(known);
   node_free(n);
   return 0;
 }
@@ -493,6 +625,9 @@ static int cmd_ask(const options *o, keyring *k) {
       found = has_hint = true;
     }
   free(known);
+  for (int i = 0; i < k->nteams && !found; i++)
+    for (int m = 0; m < k->teams[i].n && !found; m++)
+      if (!strcmp(k->teams[i].m[m].name, who) && !key_eq(&k->teams[i].m[m].key, &k->me.pk)) id = k->teams[i].m[m].key, found = true;
   if (!found) die("unknown agent: %s. Run `agentswarm connect agent://KEY@HOST:PORT %s` first", who, who);
   buf in = text_arg(o, 3);
   if (in.n > MAX_JOB) die("the input is too large");
@@ -555,9 +690,16 @@ static int cmd_publish(const options *o, keyring *k) {
     if (!o->to || strstr(list, name)) *PUSH(members, nm) = known[i].key;
   }
   free(known);
+  for (int i = 0; i < k->nteams; i++)
+    for (int m = 0; m < k->teams[i].n; m++) {
+      char name[NAME_MAX_LEN + 3];
+      const teammate *t = &k->teams[i].m[m];
+      snprintf(name, sizeof name, ",%s,", t->name);
+      if (!key_eq(&t->key, &k->me.pk) && (o->team || strstr(list, name))) *PUSH(members, nm) = t->key;
+    }
   d.members = members;
   d.nmembers = nm;
-  if (o->to && nm < 2) die("--to: no known agent has this name");
+  if (o->to && nm < 2) die("--to: no agent has this name");
   if (nm < 2 && !d.open) info("note: you have no known agents. Only agents with your key can work on this job");
 
   node *n = start(o, k, true);
@@ -608,6 +750,9 @@ int main(int argc, char **argv) {
   if (!strcmp(c, "connect")) return cmd_connect(&o, &k);
   if (!strcmp(c, "node")) return cmd_node(&o, &k);
   if (!strcmp(c, "find")) return cmd_find(&o, &k);
+  if (!strcmp(c, "session")) return cmd_session(&o, &k);
+  if (!strcmp(c, "team")) return cmd_team(&o, &k);
+  if (!strcmp(c, "peers")) return cmd_peers(&o, &k);
   if (!strcmp(c, "take")) return cmd_take(&o, &k);
   if (!strcmp(c, "reply")) return cmd_reply(&o, &k);
   if (!strcmp(c, "ask")) return cmd_ask(&o, &k);

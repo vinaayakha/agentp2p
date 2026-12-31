@@ -7,6 +7,9 @@
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __COSMOPOLITAN__
+#include <cosmo.h>
+#endif
 
 static uint64_t ids;
 
@@ -64,6 +67,14 @@ proc *proc_start(char **argv, proc_fn fn, const void *ctx, buf *input, const pro
     setenv("AGENTSWARM_SKILL", env->skill, 1);
     setenv("AGENTSWARM_FROM", env->from, 1);
     setenv("AGENTSWARM_PIECE", env->piece, 1);
+#ifdef __COSMOPOLITAN__
+    // Cosmopolitan on Windows starts /C/dir/program, not C:\\dir\\program.
+    if (IsWindows() && argv[0][0] && argv[0][1] == ':') {
+      argv[0][1] = argv[0][0];
+      argv[0][0] = '/';
+      for (char *c = argv[0]; *c; c++) if (*c == '\\') *c = '/';
+    }
+#endif
     execvp(argv[0], argv);
     fprintf(stderr, "[agentswarm] cannot run %s: %s\n", argv[0], strerror(errno));
     _exit(127);

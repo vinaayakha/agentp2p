@@ -55,8 +55,8 @@ int inbox_hold(const inbox *b) {
   snprintf(ok, sizeof ok, "%s/%s.ok", b->dir, id);
   snprintf(fail, sizeof fail, "%s/%s.fail", b->dir, id);
   buf m = {0}, out = {0};
-  snprintf(t, sizeof t, "task: %s\nskill: %s\nfrom: %s\n--- text ---\n", id, b->skill, b->from);
-  buf_str(&m, t);
+  buf_str(&m, b->from);
+  buf_c(&m, '\n');
   for (size_t n; (n = fread(t, 1, sizeof t, stdin)) > 0;) buf_add(&m, t, n);
   if ((mkdir(b->dir, 0700) && errno != EEXIST) || !write_file(task, bsl(&m))) {
     fprintf(stderr, "[agentswarm] cannot write %s: %s\n", task, strerror(errno));
@@ -94,17 +94,34 @@ static bool oldest(const char *dir, const char *skill, char name[300]) {
   return name[0] != 0;
 }
 
-bool inbox_take(const char *dir, const char *skill, int64_t limit, bool (*stopped)(void), buf *text) {
+bool inbox_try(const char *dir, const char *skill, inbox_task *t) {
   char name[300], from[900], to[900];
-  for (int64_t end = mono_ms() + limit; !stopped(); nap()) {
-    while (oldest(dir, skill, name)) {
-      snprintf(from, sizeof from, "%s/%s", dir, name);
-      snprintf(to, sizeof to, "%s/%.*s.busy", dir, (int)strlen(name) - 5, name);
-      if (!rename(from, to) && read_file(to, text)) return true;   // rename: only one session wins
+  while (oldest(dir, skill, name)) {
+    int stem = (int)strlen(name) - 5;               // without ".task"
+    snprintf(from, sizeof from, "%s/%s", dir, name);
+    snprintf(to, sizeof to, "%s/%.*s.busy", dir, stem, name);
+    buf b = {0};
+    if (rename(from, to) || !read_file(to, &b)) {   // rename: only one session wins
+      buf_free(&b);
+      continue;
     }
-    if (mono_ms() > end) break;
+    *t = (inbox_task){0};
+    snprintf(t->id, sizeof t->id, "%.*s", ID_LEN, name);
+    snprintf(t->skill, sizeof t->skill, "%.*s", stem - ID_LEN - 1, name + ID_LEN + 1);
+    size_t n = 0;                                   // the first line is the sender
+    while (n < b.n && b.p[n] != '\n') n++;
+    snprintf(t->from, sizeof t->from, "%.*s", (int)n, (const char *)b.p);
+    if (n < b.n) buf_add(&t->text, b.p + n + 1, b.n - n - 1);
+    buf_free(&b);
+    return true;
   }
   return false;
+}
+
+bool inbox_open(const char *dir, const inbox_task *t) {
+  char p[900];
+  snprintf(p, sizeof p, "%s/%s.%s.busy", dir, t->id, t->skill);
+  return !is_stale(p);
 }
 
 const char *inbox_reply(const char *dir, const char *id, bool good, slice answer) {
