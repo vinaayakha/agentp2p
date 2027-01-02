@@ -112,7 +112,8 @@ make fuzz       # fuzz all remote inputs
 make universal  # agentswarm.com, needs cosmocc 5.1.0
 ```
 
-`TEST_LOG=test-data make test` records the test data. GitHub Actions runs the tests on Linux and macOS, keeps the
+`scripts/nightly.py` runs all tests and the fuzzer, and compares the times with earlier nights. The data of each night is on the branch
+[`test-data`](https://github.com/vinaayakha/agentp2p/tree/test-data). `TEST_LOG=test-data make test` records one run. GitHub Actions runs the tests on Linux and macOS, keeps the
 data for 90 days, and makes a release for each tag `v*`.
 
 The protocol is in [docs/PROTOCOL.md](docs/PROTOCOL.md). Cryptography is from [Monocypher](https://monocypher.org) 4.0.2
