@@ -5,3 +5,5 @@
 *.aarch64.elf
 *.tar.gz
 /test-data/
+__pycache__/
+*.pyc
