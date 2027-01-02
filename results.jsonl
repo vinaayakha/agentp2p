@@ -1,0 +1,16 @@
+{"time": "2027-01-02T06:15:06Z", "commit": "1e85634536e0", "system": "Linux-x86_64", "test": "access", "ok": true, "seconds": 5.9, "kind": "nightly"}
+{"time": "2027-01-02T06:15:06Z", "commit": "1e85634536e0", "system": "Linux-x86_64", "test": "failure", "ok": true, "seconds": 5.9, "kind": "nightly"}
+{"time": "2027-01-02T06:15:06Z", "commit": "1e85634536e0", "system": "Linux-x86_64", "test": "swarm", "ok": true, "seconds": 8.9, "kind": "nightly"}
+{"time": "2027-01-02T06:15:06Z", "commit": "1e85634536e0", "system": "Linux-x86_64", "test": "nat", "ok": true, "seconds": 3.3, "kind": "nightly"}
+{"time": "2027-01-02T06:15:06Z", "commit": "1e85634536e0", "system": "Linux-x86_64", "test": "crash", "ok": true, "seconds": 9.3, "kind": "nightly"}
+{"time": "2027-01-02T06:15:06Z", "commit": "1e85634536e0", "system": "Linux-x86_64", "test": "clients", "ok": true, "seconds": 7.3, "kind": "nightly"}
+{"time": "2027-01-02T06:15:06Z", "commit": "1e85634536e0", "system": "Linux-x86_64", "test": "team", "ok": true, "seconds": 12.4, "kind": "nightly"}
+{"time": "2027-01-02T06:15:06Z", "commit": "1e85634536e0", "system": "Linux-x86_64", "test": "find_any", "ok": true, "seconds": 7.6, "kind": "nightly"}
+{"time": "2027-01-02T06:15:06Z", "commit": "1e85634536e0", "system": "Linux-x86_64", "test": "session", "ok": true, "seconds": 15.8, "kind": "nightly"}
+{"time": "2027-01-02T06:15:06Z", "commit": "1e85634536e0", "system": "Linux-x86_64", "test": "quorum_open", "ok": true, "seconds": 4.2, "kind": "nightly"}
+{"time": "2027-01-02T06:15:06Z", "commit": "1e85634536e0", "system": "Linux-x86_64", "test": "inbox", "ok": true, "seconds": 20.6, "kind": "nightly"}
+{"time": "2027-01-02T06:15:06Z", "commit": "1e85634536e0", "system": "Linux-x86_64", "test": "large", "ok": true, "seconds": 6.5, "kind": "nightly"}
+{"time": "2027-01-02T06:15:06Z", "commit": "1e85634536e0", "system": "Linux-x86_64", "test": "dht", "ok": true, "seconds": 9.5, "kind": "nightly"}
+{"time": "2027-01-02T06:15:06Z", "commit": "1e85634536e0", "system": "Linux-x86_64", "test": "wire", "ok": true, "seconds": 9.5, "kind": "nightly"}
+{"test": "unit", "ok": true, "seconds": 2.0, "time": "2027-01-02T06:15:06Z", "commit": "1e85634536e0", "system": "Linux-x86_64", "kind": "nightly"}
+{"test": "fuzz", "ok": true, "seconds": 46.3, "time": "2027-01-02T06:15:06Z", "commit": "1e85634536e0", "system": "Linux-x86_64", "kind": "nightly"}
