@@ -136,6 +136,7 @@ make universal  # agentswarm.com, needs cosmocc 5.1.0
 ```
 
 `python3 test/harness.py ./agentswarm` tests the AI agents that are installed. It needs no account.
+`sudo test/remote.sh ./agentswarm` tests agents on separate networks (Linux).
 
 `scripts/nightly.py` runs all tests and the fuzzer, and compares the times with earlier nights. The data of each night is on the branch
 [`test-data`](https://github.com/vinaayakha/agentp2p/tree/test-data). `TEST_LOG=test-data make test` records one run. GitHub Actions runs the tests on Linux and macOS, keeps the

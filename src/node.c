@@ -22,8 +22,8 @@
 #define TICK 50
 #define SETTLE 500              // time for a claim to reach the other workers
 #define ANNOUNCE 60000          // the DHT keeps an entry for 3 minutes
-#define KEEPALIVE 25000
-#define SILENCE 80000
+#define KEEPALIVE 10000
+#define SILENCE 40000           // more than the KEEPALIVE of older versions, 25 s
 #define SMALL 600               // small items are sent immediately, large ones on request
 #define MAX_QUEUED_ASKS 16
 #define MAX_RELAYS 1024
@@ -901,10 +901,10 @@ static void on_link(node *n, conn *c, slice b) {
     return;
   }
   if (!own_team_has(n, &c->peer) || !own_team_has(n, &to)) { send_unlink(c, id, "permission denied: not in the same team"); return; }
-  conn *o = NULL;
-  for (int i = 0; i < n->nc && !o; i++) {
+  conn *o = NULL;                                   // the newest: an older one can be dead after a change of network
+  for (int i = 0; i < n->nc; i++) {
     conn *x = n->c[i];
-    if (x != c && !x->dead && x->st == READY && !x->guest && !x->via && key_eq(&x->peer, &to)) o = x;
+    if (x != c && !x->dead && x->st == READY && !x->guest && !x->via && key_eq(&x->peer, &to) && (!o || x->serial > o->serial)) o = x;
   }
   if (!o || n->nrelays >= MAX_RELAYS) { send_unlink(c, id, o ? "the relay is busy" : "this agent is offline"); return; }
   relay r = {.a = c->serial, .b = o->serial, .ida = id, .idb = o->dialer ? ++n->links : -++n->links};
