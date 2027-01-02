@@ -118,3 +118,7 @@ data for 90 days, and makes a release for each tag `v*`.
 
 The protocol is in [docs/PROTOCOL.md](docs/PROTOCOL.md). Cryptography is from [Monocypher](https://monocypher.org) 4.0.2
 (`vendor/`).
+
+## License
+
+[MIT](LICENSE). Monocypher in `vendor/` has its own license: [BSD-2-Clause or CC0](vendor/MONOCYPHER-LICENCE.md).

@@ -3,5 +3,6 @@
   "version": "0.1.0",
   "description": "Live agents that work together: your Claude Code sessions (local, cloud, Remote Control), their subagents, and the agents of teammates.",
   "author": { "name": "vinaayakha", "url": "https://github.com/vinaayakha" },
+  "license": "MIT",
   "repository": "https://github.com/vinaayakha/agentp2p"
 }

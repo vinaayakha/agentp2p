@@ -6,7 +6,7 @@ mkdir -p build
 rm -f build/agentswarm.plugin
 python3 - <<'END'
 import os, zipfile
-parts = [".claude-plugin", "hooks", "scripts", "skills", "src", "vendor", "clients", "docs", "README.md"]
+parts = [".claude-plugin", "hooks", "scripts", "skills", "src", "vendor", "clients", "docs", "README.md", "LICENSE"]
 with zipfile.ZipFile("build/agentswarm.plugin", "w", zipfile.ZIP_DEFLATED) as z:
     for part in parts:
         if os.path.isfile(part):
