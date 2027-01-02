@@ -436,7 +436,7 @@ static int cmd_connect(const options *o, keyring *k) {
 // node.addr: the address for commands on this machine, then the address for other agents.
 static void save_daemon(node *n, const keyring *k, const options *o, char *last, size_t size) {
   addr pub, local;
-  char p[600], t[200], hex[65];
+  char p[600], tmp[610], t[200], hex[65];
   node_address(n, &pub);
   if (!o->listen || !addr_parse(o->listen, &local) || !addr_usable(&local, NULL))   // wildcard, or port 0
     if (!addr_parse("127.0.0.1:1", &local)) return;
@@ -445,8 +445,12 @@ static void save_daemon(node *n, const keyring *k, const options *o, char *last,
   snprintf(t, sizeof t, "%s %s", addr_str(&local), addr_str(&pub));
   if (!strcmp(t, last)) return;
   snprintf(last, size, "%s", t);
-  FILE *f = fopen(p, "w");
-  if (f) fprintf(f, "%s\n", t), fclose(f);
+  snprintf(tmp, sizeof tmp, "%s.tmp", p);
+  FILE *f = fopen(tmp, "w");
+  if (f) {                                          // readers never see half a file
+    bool ok = fprintf(f, "%s\n", t) > 0;
+    if (fclose(f) || !ok || rename(tmp, p)) info("cannot write %s: %s", p, strerror(errno));
+  }
   key_hex(&k->me.pk, hex);
   info("connection string: agent://%s@%s", hex, addr_str(&pub));
 }
