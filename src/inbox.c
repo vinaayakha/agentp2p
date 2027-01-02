@@ -101,7 +101,12 @@ bool inbox_try(const char *dir, const char *skill, inbox_task *t) {
     snprintf(from, sizeof from, "%s/%s", dir, name);
     snprintf(to, sizeof to, "%s/%.*s.busy", dir, stem, name);
     buf b = {0};
-    if (rename(from, to) || !read_file(to, &b)) {   // rename: only one session wins
+    if (rename(from, to)) {                         // only one session wins
+      if (errno == ENOENT) continue;
+      debug("cannot take %s: %s", from, strerror(errno));
+      return false;                                 // for example a read-only folder: the same file would come again
+    }
+    if (!read_file(to, &b)) {
       buf_free(&b);
       continue;
     }

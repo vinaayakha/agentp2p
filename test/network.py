@@ -231,6 +231,31 @@ def test_inbox(n):
     assert n.run("w", "take", "--timeout", "1", code=4).stdout == "" and not os.listdir(n.home("w") + "/inbox")
 
 
+def test_sandbox(n):
+    """An agent in a sandbox gets a clear error in time, and does not hang."""
+    n.start("w", "--inbox", "review")
+    n.pair("me", "w")
+    out = {}
+    t = threading.Thread(target=lambda: out.update(r=n.run("me", "ask", "w", "review", "x", "--timeout", "12", code=None)))
+    t.start()
+    inbox = n.home("w") + "/inbox"
+    n.wait(lambda: os.path.isdir(inbox) and any(f.endswith(".task") for f in os.listdir(inbox)), "the task")
+    task = next(f for f in os.listdir(inbox) if f.endswith(".task"))
+    os.mkdir(f"{inbox}/{task[:-5]}.busy")                                    # nobody can take the task, not even root
+    start = time.time()
+    n.run("w", "take", "review", "--timeout", "1", code=4, timeout=10)
+    assert time.time() - start < 5
+    os.rmdir(f"{inbox}/{task[:-5]}.busy")
+    if os.geteuid():                                                         # root can write everywhere
+        os.chmod(n.home("w"), 0o500)
+        err = n.run("w", "take", "review", "--timeout", "1", code=1, timeout=10).stderr
+        os.chmod(n.home("w"), 0o700)
+        assert "cannot write to" in err and "sandbox" in err, err
+    n.run("w", "reply", re.search(r"task: (\w+)", n.run("w", "take", "review").stdout)[1], "fine")
+    t.join()
+    assert out["r"].stdout == "fine\n", out
+
+
 class Session:
     """A live agent host: reads the lines of `agentswarm session` and answers the tasks."""
 

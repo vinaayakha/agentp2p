@@ -38,6 +38,8 @@ def main():
         "network": [sys.executable, "test/network.py", "build/agentswarm-asan"],
         "fuzz": ["./build/fuzz", f"-max_total_time={FUZZ_SECONDS}", "-max_len=2048", f"-artifact_prefix={OUT}/", "build/corpus", "test/seeds"],
     }
+    if any(shutil.which(x) for x in ("claude", "codex", "gemini", "opencode")):
+        parts["harness"] = [sys.executable, "test/harness.py", "build/agentswarm-asan"]
     started = time.time()
     run = {k: subprocess.Popen(c, cwd=ROOT, env=env, stdout=open(f"{OUT}/{k}.log", "w"), stderr=subprocess.STDOUT) for k, c in parts.items()}
     took = {}
@@ -53,7 +55,7 @@ def main():
 
     path = f"{OUT}/results.jsonl"
     rows = [json.loads(x) for x in open(path)] if os.path.exists(path) else []
-    for k in ("unit", "fuzz"):
+    for k in [k for k in parts if k != "network"]:
         rows.append({"test": k, "ok": run[k].returncode == 0, "seconds": took.get(k, 900)})
     if run["network"].returncode and all(r["ok"] for r in rows):
         rows.append({"test": "network", "ok": False, "seconds": took.get("network", 900)})

@@ -80,8 +80,31 @@ instructions:
 agentswarm guide >> AGENTS.md
 ```
 
-They can then ask, share jobs, and take tasks. The tests use these commands with Claude subagents and with scripts, not with each
-of these products.
+They can then ask, share jobs, and take tasks. An agent can also be a worker without a live session. Then each task starts it
+one time:
+
+| Agent | Worker |
+|---|---|
+| Claude Code | `agentswarm node --skill claude='claude -p'` |
+| Codex | `agentswarm node --skill codex='codex exec --skip-git-repo-check -'` |
+| Gemini CLI | `agentswarm node --skill gemini='gemini --model gemini-2.5-flash'` |
+| OpenCode | `agentswarm node --skill opencode='opencode run'` |
+
+A worker cannot ask you for permission. Give it only the tools that it needs, with the settings of that agent.
+
+**Codex** runs commands in a sandbox without network access. To let it use agentswarm, add this to `~/.codex/config.toml`, with the full
+path of your home folder. The first line must be above all `[sections]`. The setting opens the network for all commands of Codex:
+
+```toml
+sandbox_mode = "workspace-write"
+
+[sandbox_workspace_write]
+network_access = true
+writable_roots = ["/home/YOU/.agentswarm"]
+```
+
+`test/harness.py` runs these four programs with a fake model: each one gives work, takes work, and delegates to the others through
+the relay of a team. Cursor and Copilot are not tested.
 
 ## Get the program
 
@@ -111,6 +134,8 @@ make test       # unit tests, then real agents on this computer, with AddressSan
 make fuzz       # fuzz all remote inputs
 make universal  # agentswarm.com, needs cosmocc 5.1.0
 ```
+
+`python3 test/harness.py ./agentswarm` tests the AI agents that are installed. It needs no account.
 
 `scripts/nightly.py` runs all tests and the fuzzer, and compares the times with earlier nights. The data of each night is on the branch
 [`test-data`](https://github.com/vinaayakha/agentp2p/tree/test-data). `TEST_LOG=test-data make test` records one run. GitHub Actions runs the tests on Linux and macOS, keeps the

@@ -140,14 +140,14 @@ node *node_new(const node_opts *o) {
   for (int i = 0; i < 20 && n->udp < 0; i++) {
     addr a = o->listen;
     if (!o->no_listen && (n->tcp = open_socket(n, SOCK_STREAM, &a)) < 0)
-      die("cannot listen on %s: %s", addr_str(&a), strerror(errno));
+      die("cannot listen on %s: %s%s", addr_str(&a), strerror(errno), errno == EPERM || errno == EACCES ? SANDBOX_HINT : "");
     n->udp = open_socket(n, SOCK_DGRAM, &a);
     n->port = o->no_listen ? 0 : a.port;
     if (n->udp >= 0) break;
     if (o->listen.port) die("cannot use UDP port %u: %s", o->listen.port, strerror(errno));
     if (n->tcp >= 0) close(n->tcp);
   }
-  if (n->udp < 0) die("cannot open a UDP socket");
+  if (n->udp < 0) die("cannot open a UDP socket: %s%s", strerror(errno), errno == EPERM || errno == EACCES ? SANDBOX_HINT : "");
   n->d = dht_new(&n->k->me, n->port, o->guest, udp_send, n);
   n->env = (conn_env){.me = &n->k->me, .name = o->name, .port = n->port, .guest = o->guest, .ctx = n, .ready = on_ready, .message = on_message};
   rnd(n->env.run, 8);

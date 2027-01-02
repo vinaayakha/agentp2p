@@ -94,4 +94,6 @@ void logf_(int level, const char *fmt, ...) __attribute__((format(printf, 2, 3))
 #define info(...) logf_(1, __VA_ARGS__)
 #define debug(...) logf_(2, __VA_ARGS__)
 void die(const char *fmt, ...) __attribute__((format(printf, 1, 2), noreturn));
+// Some AI agents run commands in a sandbox. The user must then change its settings.
+#define SANDBOX_HINT ". If this command runs in a sandbox, permit network access and writes to ~/.agentswarm"
 #endif
