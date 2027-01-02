@@ -17,8 +17,8 @@ link() {  # name, number
   ip -n ${net}hub addr add 10.77.$2.1/24 dev to-$1; ip -n ${net}hub link set to-$1 up
 }
 link a 1; link b 2
-run() { local h=$1 x=$member; shift; [ $h = hub ] && x=$bin; ip netns exec $net$h "$x" --home "$dir/$h" "$@"; }
-start() { local h=$1; shift; run $h node -v --name $h --skill "who=echo $h" "$@" 2>>"$dir/$h.log" & pids+=($!); }
+run() { local h=$1 x=$member; shift; [ $h = hub ] && x=$bin; ${replace:-} ip netns exec $net$h "$x" --home "$dir/$h" "$@"; }
+start() { local h=$1; shift; replace=exec run $h node -v --name $h --skill "who=echo $h" "$@" 2>>"$dir/$h.log" & pids+=($!); }
 start_hub() { start hub --advertise 10.77.1.1 --listen '*:7400'; hub=$!; }
 check() {  # text, limit in seconds: a must reach b
   local s=$SECONDS
@@ -36,7 +36,7 @@ check "through the relay" 15
 [ "$(run a ask b back x --timeout 15)" = a ] && echo "ok   b delegates back to a" || { echo "FAIL b delegates back to a"; bad=1; }
 before=$(grep -c dial "$dir/b.log"); sleep 45
 [ "$before" = "$(grep -c dial "$dir/b.log")" ] && echo "ok   a quiet connection stays open" || { echo "FAIL a quiet connection closed"; bad=1; }
-pkill -P $hub; kill $hub; sleep 1; start_hub
+kill $hub; wait $hub 2>/dev/null; start_hub
 check "the relay starts again" 15
 ip -n ${net}hub link set to-b down; sleep 5; ip -n ${net}hub link set to-b up
 check "the cable of b was out" 15
